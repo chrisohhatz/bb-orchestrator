@@ -9,7 +9,7 @@ import plugin from "../server.ts";
 import { Engine, ORPHAN_SETTLE_MS } from "../core/engine.ts";
 import { prune } from "../core/retention.ts";
 
-type Thread = { id: string; projectId: string; environmentId: string | null; title: string; lastReadAt: number | null; latestAttentionAt: null; status: string; archivedAt: number | null };
+type Thread = { id: string; projectId: string; environmentId: string | null; providerId?: string; title: string; lastReadAt: number | null; latestAttentionAt: null; status: string; archivedAt: number | null };
 type Tool = { name: string; execute: (p: unknown, ctx: { threadId: string }) => Promise<{ content: { text: string }[]; isError?: boolean }> };
 
 /** bb--git workspaceStatus for a worktree with these uncommitted files and this many commits not in `base`. */
@@ -29,7 +29,7 @@ afterEach(() => {
 });
 
 /** The real plugin on a fake host: lead T-lead and its thread T-w (thread:demo:1) in env E1, merged locally into main. */
-async function host() {
+async function host({ reported = true } = {}) {
   const root = mkdtempSync(join(tmpdir(), "orch-resolve-"));
   roots.push(root);
   const worktree = join(root, "wt");
@@ -40,7 +40,7 @@ async function host() {
   pre.register("T-lead", "lead", "demo");
   pre.register("T-w", "thread", "demo", "T-lead");
   pre.setEnvironment("T-w", "E1");
-  pre.report(pre.agentByThread("T-w")!, "Done", "merged into main", null); // a local merge resolves once the thread reported
+  if (reported) pre.report(pre.agentByThread("T-w")!, "Done", "merged into main", null); // a local merge resolves once the thread reported
   const threads = new Map<string, Thread>();
   const gone = new Set<string>(); // bb answers 404 for these; any other unknown id is a plain lookup failure
   const th = (id: string, environmentId: string | null) => threads.set(id, { id, projectId: "P1", environmentId, title: id, lastReadAt: null, latestAttentionAt: null, status: "idle", archivedAt: null });
@@ -53,7 +53,7 @@ async function host() {
   const env = { mergeBaseBranch: null as string | null, status: "ready" as string | undefined, path: worktree as string | null, hostId: "H1" as string | null, missing: false, error: null as unknown };
   let primaryHost: string | null | Error = "H1";
   const prs: Record<string, unknown> = {}; // no PR: this project merges locally
-  const rec = { archived: [] as string[], hidden: [] as string[], stopped: [] as string[], prompts: [] as string[], parented: [] as { threadId: string; parentThreadId: string; parentNotifications?: string }[], gitCalls: [] as string[] };
+  const rec = { archived: [] as string[], hidden: [] as string[], stopped: [] as string[], prompts: [] as string[], parented: [] as { threadId: string; parentThreadId: string; parentNotifications?: string }[], gitCalls: [] as string[], spawns: [] as { providerId: string; prompt: string; environment: { type: string; hostId?: string } }[], targets: [] as { hostId?: string; projectId?: string }[] };
   const tools = new Map<string, Tool>();
   let cliRun: ((argv: string[], ctx: { threadId: string | null; cwd: string | null }) => Promise<{ exitCode: number; stdout: string; stderr?: string }>) | null = null;
   const noop: any = new Proxy(function () {}, { get: (_t, k) => (k === "then" ? undefined : noop), apply: () => noop });
@@ -64,7 +64,7 @@ async function host() {
         return { primaryHostId: primaryHost };
       },
     },
-    providers: { models: async () => ({ modelLoadError: null, providers: [{ id: "codex", available: true }], models: [{ id: "gpt-6-astra", model: "gpt-6-astra", isDefault: true }] }) },
+    providers: { models: async (target: { hostId?: string; projectId?: string }) => { rec.targets.push(target); return { modelLoadError: null, providers: [{ id: "codex", available: true }, { id: "claude-code", available: true }], models: [{ id: "gpt-6-astra", model: "gpt-6-astra", isDefault: true, routeProviderId: "codex" }, { id: "claude-opus-5-5", model: "claude-opus-5-5", isDefault: true, routeProviderId: "claude-code" }] }; } },
     threads: {
       get: async ({ threadId }: { threadId: string }) => {
         const t = threads.get(threadId);
@@ -84,8 +84,9 @@ async function host() {
         return {};
       },
       stop: async ({ threadId }: { threadId: string }) => void rec.stopped.push(threadId),
-      spawn: async ({ prompt }: { prompt: string }) => {
-        rec.prompts.push(prompt);
+      spawn: async (request: { providerId: string; prompt: string; environment: { type: string; hostId?: string } }) => {
+        rec.spawns.push(request);
+        rec.prompts.push(request.prompt);
         th("T-succ", "E1");
         return { id: "T-succ" };
       },
@@ -98,6 +99,13 @@ async function host() {
         return { id: environmentId, path: environmentId === "E1" ? env.path : worktree, hostId: environmentId === "E1" ? env.hostId : "H1", mergeBaseBranch: env.mergeBaseBranch, status: env.status };
       },
     },
+    hosts: { list: async () => [
+      { id: "H1", name: "Mac", status: "connected", lifecycle: { phase: "active" } },
+      { id: "H2", name: "Factory", status: "connected", lifecycle: { phase: "active" } },
+      { id: "H3", name: "Offline", status: "disconnected", lifecycle: { phase: "active" } },
+      { id: "H4", name: "Twin", status: "connected", lifecycle: { phase: "active" } },
+      { id: "H5", name: "Twin", status: "connected", lifecycle: { phase: "active" } },
+    ] },
     plugins: {
       callRpc: async ({ pluginId, method, input }: { pluginId: string; method: string; input: { environmentId?: string } }) => {
         if (pluginId === "bb--github-pr-status") return prs;
@@ -164,6 +172,43 @@ test("a clean thread merged locally, with no PR and its report unread, is resolv
   assert.deepEqual(h.rec.archived, ["T-w"]);
   assert.equal(h.roleOf("T-w"), false);
 });
+
+const reviewReport = "Review complete\nNo issues found.";
+const resolveWithReportCases = [
+  { name: "ACP with no PR and a report", expected: /Resolved thread:demo:1/, resolves: true },
+  { name: "ACP with no PR and no report", omitReport: true, expected: /has no report: it reports with orch_report first/ },
+  { name: "non-ACP with a report", providerId: "codex", expected: /report= is only for ACP threads; the thread must call orch_report/ },
+  { name: "ACP with an open PR and a report", pr: "open", expected: /open PR.*merged or closed.*handed_off/ },
+  { name: "ACP with an open PR and its branch in base", pr: "open", inBase: true, expected: /open PR.*merged or closed.*handed_off/ },
+  { name: "ACP with no PR reading and a report", unreadablePr: true, expected: /PR state couldn't be confirmed/ },
+  { name: "ACP with a dirty worktree and a report", dirty: true, expected: /isn't clean: uncommitted changes in 1 file\(s\): src\/a\.ts/ },
+  { name: "ACP with a closed PR and a report", pr: "closed", expected: /its PR was closed without merging and it has reported/, resolves: true },
+  { name: "ACP with a merged PR and a report", pr: "merged", expected: /its PR is merged/, resolves: true },
+  { name: "ACP with a handed-off PR and a report", pr: "open", handoff: true, expected: /its open PR is handed off to Morgan/, resolves: true },
+];
+
+for (const c of resolveWithReportCases) {
+  test(`orch_resolve report: ${c.name}`, async () => {
+    const h = await host({ reported: false });
+    const to = "thread:demo:1";
+    h.threads.get("T-w")!.providerId = c.providerId ?? "acp-muse-ember-sbx";
+    const pr = "https://github.com/o/r/pull/9";
+    if (!c.unreadablePr) h.prs.E1 = c.pr ? { outcome: "available", pullRequest: { url: pr, number: 9, state: c.pr } } : { outcome: "absent" };
+    if (c.pr && !c.inBase) {
+      h.remotes.push("origin/feat");
+      h.git.E1 = (input: { mergeBaseBranch?: string }) => (input.mergeBaseBranch === "origin/feat" ? status([], 0, "origin/feat") : status([], 3));
+    }
+    if (c.dirty) h.git.E1 = status(["src/a.ts"], 0);
+    const out = await h.call("orch_resolve", { to, report: c.omitReport ? undefined : reviewReport, handed_off: c.handoff ? { pr, owner: "Morgan" } : undefined });
+    assert.match(out, c.expected);
+    assert.deepEqual(h.rec.archived, c.resolves ? ["T-w"] : []);
+    assert.equal(h.roleOf("T-w"), !c.resolves);
+    const reports = h.pre.board().filter((row) => row.kind === "report" && row.from === to);
+    assert.deepEqual(reports.map((row) => row.body), c.resolves ? [reviewReport] : []);
+    assert.equal(h.pre.lastReport(to), c.resolves ? "Review complete" : null);
+    assert.deepEqual(h.pre.projectBook("demo").done.filter((row) => row.kind === "report").map((row) => row.text), c.resolves ? ["Review complete"] : []);
+  });
+}
 
 test("role clear leaves a running worker's waiting mail and later sends as dead letters", async () => {
   const h = await host();
@@ -273,6 +318,57 @@ test("a handoff of a thread whose scoping task is closed gets no scoping text", 
   writeFileSync(join(h.worktree, "handoff-2026-11-14.md"), "# handoff\n");
   await h.call("orch_handoff", { to: "thread:demo:1", file: "handoff-2026-11-14.md", provider: "codex" });
   assert.doesNotMatch(h.rec.prompts[0]!, /scoping thread/, "the task is over: the thread is an ordinary one now");
+});
+
+test("lead spawn resolves a connected host before provider validation and releases rejected reservations", async () => {
+  const h = await host();
+  const lead = h.pre.agentByThread("T-lead")!;
+  const cos = h.pre.register("T-cos", "cos", null);
+  const plan = h.pre.ask(lead, { title: "Plan", question: "Start a thread?", options: [{ label: "Go" }, { label: "Wait" }], kind: "plan", threads: 1 });
+  h.pre.triageAskPerson(cos, plan.id, { question: "Start a thread?", options: [{ label: "Go" }, { label: "Wait" }], allowText: false });
+  h.pre.personAnswer(plan.id, h.pre.needsYou().cards[0]!.rev, "1", null, "desktop");
+  const args = { plan: plan.id, title: "Factory work", prompt: "Do the work", provider: "codex", host: "Factory" };
+  assert.match(await h.call("orch_spawn_thread", { ...args, host: "unknown" }), /unknown.*Mac \(H1\).*Factory \(H2\)/);
+  assert.match(await h.call("orch_spawn_thread", { ...args, host: "H3" }), /H3.*Mac \(H1\).*Factory \(H2\)/);
+  assert.match(await h.call("orch_spawn_thread", { ...args, host: "Twin" }), /Twin.*Twin \(H4\).*Twin \(H5\)/);
+  assert.equal(h.rec.spawns.length, 0);
+  assert.equal(h.rec.targets.length, 0);
+  assert.match(await h.call("orch_spawn_thread", args), /Started thread:demo:/);
+  assert.equal(h.rec.spawns.length, 1);
+  assert.equal(h.rec.spawns[0]!.providerId, "codex");
+  assert.equal(h.rec.spawns[0]!.environment.hostId, "H2");
+  assert.equal(h.rec.targets[0]!.hostId, "H2");
+});
+
+test("omitting host keeps lead spawn on its own machine", async () => {
+  const h = await host();
+  const lead = h.pre.agentByThread("T-lead")!;
+  const cos = h.pre.register("T-cos", "cos", null);
+  const plan = h.pre.ask(lead, { title: "Plan", question: "Start a thread?", options: [{ label: "Go" }, { label: "Wait" }], kind: "plan", threads: 1 });
+  h.pre.triageAskPerson(cos, plan.id, { question: "Start a thread?", options: [{ label: "Go" }, { label: "Wait" }], allowText: false });
+  h.pre.personAnswer(plan.id, h.pre.needsYou().cards[0]!.rev, "1", null, "desktop");
+  assert.match(await h.call("orch_spawn_thread", { plan: plan.id, title: "Local work", prompt: "Do the work", provider: "codex" }), /Started thread:demo:/);
+  assert.equal(h.rec.spawns[0]!.environment.hostId, "H1");
+  assert.equal(h.rec.targets[0]!.hostId, "H1");
+});
+
+test("operator spawn validates its selected host and keeps project default when omitted", async () => {
+  const h = await host();
+  const promptFile = join(h.root, "prompt.md");
+  writeFileSync(promptFile, "Do the work");
+  const command = ["spawn", "thread", "demo", "--project-id", "P1", "--title", "Operator work", "--prompt-file", promptFile, "--provider", "codex", "--host", "H2"];
+  assert.match((await h.cli([...command.slice(0, -1), "H3"], null)).stderr, /H3.*Mac \(H1\).*Factory \(H2\)/);
+  assert.equal(h.rec.spawns.length, 0);
+  assert.match((await h.cli(command, null)).stdout, /T-succ is thread:demo:/);
+  assert.equal(h.rec.spawns[0]!.providerId, "codex");
+  assert.equal(h.rec.spawns[0]!.environment.hostId, "H2");
+  assert.equal(h.rec.targets[0]!.hostId, "H2");
+  const defaults = await host();
+  const defaultPrompt = join(defaults.root, "prompt.md");
+  writeFileSync(defaultPrompt, "Do the work");
+  assert.match((await defaults.cli(["spawn", "thread", "demo", "--project-id", "P1", "--title", "Default work", "--prompt-file", defaultPrompt], null)).stdout, /T-succ is thread:demo:/);
+  assert.equal(defaults.rec.spawns[0]!.providerId, "claude-code");
+  assert.equal(defaults.rec.spawns[0]!.environment.type, "project-default");
 });
 
 test("the sweep lists retired threads clean or dirty, refuses agents, and --apply hides predecessors and archives the clean", async () => {

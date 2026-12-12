@@ -105,6 +105,7 @@ The Orchestrator's main settings:
 | `retentionDays` | 0 | Delete finished mail, settled cards, closed PR waits, old Board rows and Steward alarms after this many days, once a day. Open items, and anything they point at, always stay. 0: keep forever. |
 | `activityRetentionDays` | 0 | The same for the activity log (the project pages' history). 0: keep forever. `bb orchestrator prune --dry-run` shows what either would delete. |
 | `pokemon` | off | Gives each agent a Pokémon that evolves as it levels, and each project a Pokémon type: its lead and threads share the type, and its colour is the project's accent. Off: neutral avatars, no Pokémon name anywhere, and no project accent. See [orchestrator/NOTICE-pokemon.md](orchestrator/NOTICE-pokemon.md). |
+| `monTheme` | `pokemon` | `pokemon` or `digimon`, used only when `pokemon` is on. Switching themes preserves assignments and levels. Digimon colour pixel sprites load from Humulos with two-frame CSS animation; reduced motion shows frame 1. See [orchestrator/NOTICE-digimon.md](orchestrator/NOTICE-digimon.md). |
 
 ### Session management
 
@@ -281,8 +282,9 @@ bb plugin install path:$PWD/orchestrator   # run your checkout in bb; bb plugin 
 - **EmulatorJS** (GPL-3.0) and its **mGBA** core (MPL-2.0) are not part of this repository. The Game Boy tab loads them
   at runtime from the EmulatorJS CDN, and their licenses apply to that code. No game ROM is included: you supply your
   own, legally obtained.
-- **Pokémon** are off by default and no Pokémon images are part of this repository. With the `pokemon` setting on,
-  sprites load at runtime from the PokeAPI sprites project. See [orchestrator/NOTICE-pokemon.md](orchestrator/NOTICE-pokemon.md).
+- **Pokémon** are off by default and no Pokémon images are part of this repository. With the `pokemon` setting on and
+  `monTheme` set to `pokemon`, sprites load at runtime from the PokeAPI sprites project. See [orchestrator/NOTICE-pokemon.md](orchestrator/NOTICE-pokemon.md).
+- **Digimon** colour V-pet pixel sprites load at runtime from [Humulos's Digitama Hatchery](https://humulos.com/digimon/) when `pokemon` is on and `monTheme` is `digimon`. CSS alternates two single-frame GIFs; reduced motion shows frame 1. No images are bundled. See [orchestrator/NOTICE-digimon.md](orchestrator/NOTICE-digimon.md).
 
 ### Trademarks
 

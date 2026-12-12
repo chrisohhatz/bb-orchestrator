@@ -1,8 +1,12 @@
 // Sprites load at runtime from PokeAPI's public sprite repo, never bundled.
 
+import { digimonByName, digimonFormAt, type MonTheme } from "./digimon.ts";
+import { digimonFrames } from "./digimon-sprites.ts";
+
 export interface Mon {
   name: string;
   dex: number;
+  theme?: "digimon";
 }
 
 const m = (name: string, dex: number): Mon => ({ name, dex });
@@ -100,7 +104,7 @@ export const MON_POOLS: Record<"cos" | "steward" | "lead" | "thread", readonly M
   thread: [...new Set(TYPES.flatMap((t) => t.threads))].map(lineMon),
 };
 /** Never picked: old rows still name them, so they keep resolving. */
-const RETIRED_MONS: readonly Mon[] = [
+export const RETIRED_MONS: readonly Mon[] = [
   m("Bidoof", 399), m("Zigzagoon", 263), m("Rattata", 19), m("Sentret", 161), m("Patrat", 504), m("Kricketot", 401),
   m("Larvesta", 636), m("Eevee", 133), m("Staryu", 120), m("Onix", 95), m("Joltik", 595), m("Regigigas", 486),
 ];
@@ -117,7 +121,7 @@ export function pickType(project: string, taken: readonly string[]): MonType {
 }
 
 const BY_NAME = new Map([...Object.values(MON_POOLS).flat(), ...RETIRED_MONS, ...Object.keys(LINES).map(lineMon)].map((x) => [x.name, x]));
-export const monByName = (name: string | null | undefined): Mon | null => (name ? (BY_NAME.get(name) ?? PACK_NAMES.get(name) ?? null) : null);
+export const monByName = (name: string | null | undefined): Mon | null => (name ? (BY_NAME.get(name) ?? PACK_NAMES.get(name) ?? digimonByName(name)) : null);
 export const builtInMon = (name: string): Mon | null => BY_NAME.get(name) ?? null;
 
 export function pickMon(role: keyof typeof MON_POOLS, taken: readonly string[], type: string | null = null): Mon {
@@ -137,6 +141,7 @@ const SPRITES = "https://raw.githubusercontent.com/PokeAPI/sprites/master/sprite
 export const isShiny = (role: string | null | undefined) => role === "cos" || role === "steward" || role === "lead";
 /** Animated Black/White sprite (dex ≤ 649), and a still one for reduced motion or as a fallback. */
 export const monSprite = (x: Mon, animated: boolean, shiny = false) => {
+  if (x.theme === "digimon") return digimonFrames(x)?.[0] ?? "";
   const s = shiny ? "shiny/" : "";
   return animated && x.dex <= 649 ? `${SPRITES}/versions/generation-v/black-white/animated/${s}${x.dex}.gif` : `${SPRITES}/${s}${x.dex}.png`;
 };
@@ -330,3 +335,6 @@ export function pickPackThread(taken: readonly string[], type: string | null, fi
   const name = own.find(free) ?? any.find(free) ?? shared(own, taken);
   return monByName(name)!;
 }
+
+export const themedFormAt = (base: string | null | undefined, level: number, theme: MonTheme = "pokemon", pin: StagePin | null = null): Mon | null =>
+  theme === "digimon" ? digimonFormAt(base ? baseOf(base) : base, level) : formAt(base, level, pin);

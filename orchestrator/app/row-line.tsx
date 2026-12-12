@@ -51,7 +51,7 @@ export function RowLine({ a, live = false }: { a: Agent; live?: boolean }) {
   const role = roleOf(a.address);
   const tone = role ? ROLE_TONES[role] : null;
   const m = spriteMon(a.form ?? a.mon, a.formDex);
-  const shiny = isShiny(a.role);
+  const shiny = m?.theme !== "digimon" && isShiny(a.role);
   const p = a.persona ?? null; // 2026-11-18: with a personas pack, its person
   const name = rowName(a);
   const priority = a.role === "lead" && a.priority && a.priority in PRIORITY_TONES ? (a.priority as Priority) : null;

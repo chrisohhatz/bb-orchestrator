@@ -84,13 +84,14 @@ export function rowIconCss(agents: Iterable<Pick<Agent, "threadId" | "role" | "m
     // the exact chain bb draws (link, then its title span, then the icon): a looser match leaks into a neighbour row
     const row = `a[data-sidebar-thread-id="${a.threadId}"] + span > span > [data-sidebar-thread-provider]`;
     const box = `width: ${px}px; height: ${px}px; margin: -${(px - 16) / 2}px 4px -${(px - 16) / 2}px -${px - 30}px; position: relative; top: 9px;`;
+    const digimon = f.kind === "mon" && f.mon.theme === "digimon";
     const bg =
       f.kind === "person"
         ? f.partner
-          ? `background: url("${monSprite(f.partner, true, f.shiny)}") right bottom / 60% no-repeat, url("${f.image}") left top / 85% no-repeat;`
+          ? `background: url("${monSprite(f.partner, true, f.partner.theme !== "digimon" && f.shiny)}") right bottom / 60% no-repeat, url("${f.image}") left top / 85% no-repeat;`
           : `background: url("${f.image}") center / contain no-repeat;`
-        : `background: url("${monSprite(f.mon, true, f.shiny)}") center / contain no-repeat;`;
-    out.push(`${row} > * { display: none !important; }`, `${row} { ${box} ${bg} image-rendering: pixelated; }`);
+        : `background: url("${monSprite(f.mon, true, !digimon && f.shiny)}") center / ${digimon ? "cover" : "contain"} no-repeat;`;
+    out.push(`${row} > * { display: none !important; }`, `${row} { ${box} ${bg} image-rendering: ${digimon ? "auto" : "pixelated"};${digimon ? " border-radius: 22%;" : ""} }`);
   }
   return out;
 }

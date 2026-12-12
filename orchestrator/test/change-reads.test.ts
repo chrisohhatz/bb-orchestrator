@@ -680,7 +680,7 @@ test("which change refetches which read", () => {
   assert.deepEqual(touched({ tables: [NEXT_MOVES] }), reads("deliverables", "deliverable"));
   assert.deepEqual(touched({ tables: [OWNER_MAIL] }), reads("feed", "feedThread", "cosLine"), "an open conversation shows the owner's mail too");
   assert.deepEqual(touched({ tables: ["prs"] }), reads("needsYou", "board", "projects", "projectAgents", "scope", "deliverables", "deliverable", "projectHistory", "workBoard", "boardSince", "boardShipped", "whatsLeft"));
-  assert.deepEqual(touched({ tables: ["xp"] }), reads("board", "projects", "agents", "projectAgents"), "Delivered shows a lead's persona, which no XP changes");
+  assert.deepEqual(touched({ tables: ["xp"] }), reads("needsYou", "board", "projects", "agents", "projectAgents", "scope", "deliverables", "deliverable", "feed", "feedThread", "cosLine"), "a Digimon agent's shown name follows its level");
   assert.deepEqual(touched({ tables: ["pr_readings"] }), reads("needsYou", "board", "projects", "projectAgents", "scope", "deliverables", "deliverable", "projectHistory", "workBoard", "boardSince", "boardShipped", "whatsLeft"), "a gh reading settles a PR on the board, its project card, lane and thread flow");
   assert.deepEqual(touched({ tables: [PR_EVENTS] }), reads("needsYou", "projectAgents", "scope", "deliverables", "deliverable"));
   assert.ok(!touched({ tables: ["events"] }).includes("projectAgents"));

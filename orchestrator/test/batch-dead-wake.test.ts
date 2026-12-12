@@ -128,3 +128,39 @@ test("a re-routed dead letter keeps its own policy: an INFO with a deadline does
   assert.equal(s.sent.filter((x) => x.threadId === "T-lead" && x.item.id.startsWith("wake:")).length, 0, "not before its deadline");
   assert.equal(s.e.batch.read(s.lead).count, 1, "but it is unread for the lead");
 });
+
+test("a thread that can't call orch tools gets its digest marked read on delivery, told how to answer, and its wake never dies", async () => {
+  const db = new DatabaseSync(":memory:");
+  const clock = { t: 100_000 };
+  const sent: { threadId: string; text: string }[] = [];
+  const e = new Engine(
+    db as never,
+    {
+      now: () => clock.t,
+      deliver: async (threadId: string, text: string): Promise<DeliverResult> => (sent.push({ threadId, text }), { delivery: "sent" }),
+      mirror: () => {},
+      changed: () => {},
+      log: () => {},
+      ackForThem: (threadId: string) => (threadId === "T-ember" ? "Answer your lead with: bb thread tell T-lead '<message>'." : null),
+    },
+    { batchInbox: true, inboxDebounceMs: 2000, resendMs: 10_000 },
+  );
+  const lead = e.register("T-lead", "lead", "demo");
+  const ember = e.register("T-ember", "thread", "demo", "T-lead", null, 1);
+  const codex = e.register("T-codex", "thread", "demo", "T-lead", null, 2);
+  for (const a of [lead, ember, codex]) e.setStatus(a.threadId, "idle");
+  e.send(lead, ember.address, "rebase onto dev and rerun the proof", null, null, { severity: "ACTION" });
+  e.send(lead, codex.address, "rebase onto dev and rerun the proof", null, null, { severity: "ACTION" });
+  for (let i = 0; i < 6; i++) {
+    clock.t += 11_000;
+    await e.flush();
+  }
+  const toEmber = sent.filter((x) => x.threadId === "T-ember");
+  assert.equal(toEmber.length, 1, "one wake, not a resend loop");
+  assert.match(toEmber[0]!.text, /rebase onto dev and rerun the proof/);
+  assert.match(toEmber[0]!.text, /bb thread tell T-lead/);
+  assert.doesNotMatch(toEmber[0]!.text, /orch_ack with its cursor/);
+  assert.equal(e.batch.read(ember).count, 0, "marked read on delivery");
+  assert.notEqual(e.batch.wakes().find((w) => w.recipient === ember.address)?.state, "dead");
+  assert.equal(e.batch.read(codex).count, 1, "a thread with orch tools still acks for itself");
+});

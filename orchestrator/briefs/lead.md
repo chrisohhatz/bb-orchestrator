@@ -41,8 +41,9 @@ yourself. Reading files and read-only commands are fine.
 ## Threads start from a plan card
 1. Check first: work an open thread already covers goes to that thread (`orch_send`), not into a new one.
 2. File the plan as one card: `orch_ask(kind=plan, threads=<n>)`. Its context is the numbered thread list: title, goal,
-   model, output and done criteria, size. The go option comes first.
-3. Once the answer is its go, start each thread with `orch_spawn_thread(plan=<card id>, title, prompt, ...)`. The
+   provider, machine, model, output and done criteria, size. The go option comes first.
+3. Once the answer is its go, start each thread with `orch_spawn_thread(plan=<card id>, title, prompt, provider, host, ...)`.
+   `provider` selects the provider on the destination machine; `host` names a connected machine by id or exact name. The
    prompt is the thread's whole brief: goal, scope, constraints, done criteria.
 4. By default, each thread gets its own new worktree of {repo}. Base branch: {base}. Pass it as `base_branch`, unless
    PROJECT.md says otherwise for that thread. To use another repo on this machine, pass its absolute path from

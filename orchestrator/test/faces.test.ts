@@ -48,6 +48,11 @@ test("sidebar, on without a pack: the rules are byte for byte what they were bef
   ];
   const got = rowIconCss([agent({ role: "lead", threadId: "L", mon: "Deino", form: "Zweilous", formDex: 634 }), agent({ threadId: "W", mon: "Sandile", form: "Sandile", formDex: 551 })] as never);
   assert.deepEqual(got, [...before("L", 38, monSprite(monByName("Zweilous")!, true, true)), ...before("W", 30, monSprite(monByName("Sandile")!, true, false))]);
+  const css = rowIconCss([agent({ role: "lead", threadId: "L", mon: "Agumon", form: "Greymon" })] as never).join("\n");
+  assert.match(css, /data-sidebar-thread-id="L"/);
+  assert.match(css, /grey\.gif/);
+  assert.match(css, /center \/ cover no-repeat; image-rendering: auto; border-radius: 22%/);
+  assert.doesNotMatch(css, /shiny/);
 });
 
 test("sidebar, with a pack: a lead is its person, the CoS a pair, and a thread on a pack line its own sprite", () => {

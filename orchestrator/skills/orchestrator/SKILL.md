@@ -176,6 +176,7 @@ from the app's Needs you page, and write to a lead only from its Projects row (a
 ```
 bb orchestrator status
 bb orchestrator role set <threadId> <cos|steward|lead|thread> [<project>]
+bb orchestrator spawn <role> [<project>] --project-id <id> --title T --prompt-file F [--parent <threadId>] [--provider P] [--model M] [--reasoning L] [--host <id-or-name>]
 bb orchestrator inbox [--thread <id>] [--hook]
 bb orchestrator stop|start <address>
 bb orchestrator compact-cos [--force]

@@ -80,7 +80,7 @@ test("each real brief fills with exactly the variables the server passes, and sa
 test("the lead brief carries the rules a lead can't work without", () => {
   const text = loadBrief(BRIEF_DIR, "lead", { slug: "s", address: "lead:s", pokemon: "", folder: "/f", repo: "/r", base: "dev", owner: "the owner" });
   assert.match(text, /lead:s/);
-  for (const must of ["PROJECT.md", "library/plan.md", "orch_ask(kind=plan", "orch_spawn_thread", "base_branch", "orch_deliver", "revises", "proof", "orch_resolve", "orch_handoff", "memory_search", "PROJECT.md win"]) {
+  for (const must of ["PROJECT.md", "library/plan.md", "orch_ask(kind=plan", "orch_spawn_thread", "provider", "host", "base_branch", "orch_deliver", "revises", "proof", "orch_resolve", "orch_handoff", "memory_search", "PROJECT.md win"]) {
     assert.ok(text.includes(must), `the lead brief mentions ${must}`);
   }
   assert.match(text, /worktree of \/r\. Base branch: dev\./);

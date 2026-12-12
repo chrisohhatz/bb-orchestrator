@@ -42,4 +42,8 @@ test("rows without a person are drawn as before: the priority chip after the Pok
   assert.doesNotMatch(s, /<svg/);
   const t = html({ threadId: "thr_t", address: "thread:edge-cli:3", role: "thread", project: "edge-cli", level: 12, mon: "Shinx", form: "Shinx", formDex: 403, monType: "electric", priority: null, persona: null });
   assert.equal(seen(t), "Thread Lv 12 Shinx");
+  const digimonRow = html({ ...lead("high", null), mon: "Agumon", form: "Greymon", formDex: null });
+  assert.equal(seen(digimonRow), "Lead Lv 43 Greymon high");
+  assert.match(digimonRow, /title="Greymon · lead:edge-cli · high priority"/);
+  assert.doesNotMatch(digimonRow, /Shiny/);
 });

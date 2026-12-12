@@ -1245,6 +1245,8 @@ export class BatchInbox {
     deliver(a: Agent, text: string, token: string, bare: string, meta?: WakeMeta): Promise<DeliverResult>;
     /** One line into a running turn (steer-if-active). */
     nudge?(a: Agent, text: string, token: string): Promise<DeliverResult>;
+    /** A recipient that can't call orch tools: its digest is marked read once delivered, and this line says how to answer. */
+    ackForThem?(a: Agent): string | null;
     log(text: string): void;
     /** An item that must not wake anyone now (an imported item whose route is off): it stays unread. */
     paused?(itemId: string): boolean;
@@ -1502,9 +1504,12 @@ export class BatchInbox {
       }
       try {
         const bare = `[orchestrator] Inbox wake ${w.token}. Actionable unread mail is waiting. Read unread with orch_inbox a page at a time: handle each page, then orch_ack(through=<its cursor>). This wake is not the mail; unread persists until acknowledged.`;
-        const digest = (page: InboxPage) => `[orchestrator] Inbox wake ${w.token}. This is your digest: ${page.cursor
-          ? "handle it, then orch_ack with its cursor; no orch_inbox call needed."
-          : "follow the reading instructions below."} ${page.text}`;
+        const answerLine = o.ackForThem?.(a) ?? null;
+        const digest = (page: InboxPage) => `[orchestrator] Inbox wake ${w.token}. This is your digest: ${answerLine
+          ? `it is marked read for you, since your runtime can't call orch tools. ${answerLine}`
+          : page.cursor
+            ? "handle it, then orch_ack with its cursor; no orch_inbox call needed."
+            : "follow the reading instructions below."} ${page.text}`;
         const { page: d, meta } = this.readWithMeta(a, WAKE_DIGEST_CAP, (page) => inboxResponseBytes(digest(page)));
         const text = d.count || d.more ? digest(d) : bare;
         const result = await o.deliver(a, text, w.token, bare, meta);
@@ -1516,6 +1521,10 @@ export class BatchInbox {
         else {
           const sentAt = this.now();
           const queuedId = result.delivery === "queued" ? result.queuedMessageId : null;
+          if (answerLine && d.cursor && text !== bare) {
+            this.ack(a, d.cursor);
+            continue;
+          }
           this.db
             .prepare(`UPDATE inbox_wakes SET state=?,queued_id=?,last_at=?,host_offline_poked_id=NULL,host_offline_attempts=0 WHERE recipient=? AND token=?`)
             .run(queuedId ? "queued" : "sent", queuedId, sentAt, recipient, w.token);

@@ -7,6 +7,7 @@ import { styleHref } from "./style-href.ts";
 import { useState, type CSSProperties } from "react";
 import { isShiny, monSprite } from "../mons.ts";
 import { spriteMon } from "./faces.ts";
+import { digimonFrames } from "../digimon-sprites.ts";
 import { Avatar, AvatarFallback } from "./ui/avatar.tsx";
 import { ROLE_TONES, roleOf } from "./palette.ts";
 
@@ -16,6 +17,15 @@ import { ROLE_TONES, roleOf } from "./palette.ts";
  */
 const MON_CSS = `
 [data-orch] .orch-mon { flex: none; }
+`;
+
+const DIGIMON_CSS = `
+[data-orch] .orch-mon[data-theme="digimon"][data-mon] { display: inline-grid; place-items: center; grid-template: 100% / 100%; }
+[data-orch] .orch-mon[data-theme="digimon"][data-mon] img { width: calc(var(--mon) * 1.25); height: calc(var(--mon) * 1.25); width: round(nearest, calc(var(--mon) * 1.25), 1px); height: round(nearest, calc(var(--mon) * 1.25), 1px); max-width: none; object-fit: contain; image-rendering: pixelated; grid-area: 1 / 1; animation: orch-mon-bob 3s ease-in-out infinite, orch-mon-frame 1s steps(1, end) infinite; }
+[data-orch] .orch-mon[data-theme="digimon"][data-mon] img + img { opacity: 0; }
+@keyframes orch-mon-bob { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-2px); } }
+@keyframes orch-mon-frame { 0% { opacity: 1; } 50%, 100% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { [data-orch] .orch-mon[data-theme="digimon"][data-mon] img { animation: none; } }
 `;
 
 const AVATAR_SIZES = [16, 20, 24, 32, 40, 48] as const;
@@ -28,9 +38,11 @@ export function MonSprite({ mon, dex, address, size = 32, boost = true }: { mon:
   const m = spriteMon(mon, dex);
   const role = roleOf(address);
   const box = role === "cos" && boost ? Math.round(size * 1.25) : size; // side by side with others, the same box
-  const shiny = isShiny(role);
-  const still = m ? monSprite(m, false, shiny) : null;
-  const moving = m ? monSprite(m, true, shiny) : null;
+  const shiny = m?.theme !== "digimon" && isShiny(role);
+  const frames = m ? digimonFrames(m) : null;
+  const still = m && !frames ? monSprite(m, false, shiny) : null;
+  const moving = m && !frames ? monSprite(m, true, shiny) : null;
+  const sprite = frames?.[0] ?? moving;
   const [failed, setFailed] = useState<string | null>(null);
   const style = { "--mon": `${box}px`, width: box, height: box } as CSSProperties; // inline, so the box holds outside [data-orch] too
   const label = m ? `${shiny ? "Shiny " : ""}${m.name} · ${address}` : address;
@@ -38,11 +50,20 @@ export function MonSprite({ mon, dex, address, size = 32, boost = true }: { mon:
   const named = AVATAR_SIZES.find((x) => x === box);
 
   return (
-    <Avatar variant="sprite" className="orch-mon inline-flex align-middle" size={named ? (String(named) as `${typeof named}`) : "default"} style={style} title={label} data-mon={m?.name ?? ""}>
+    <Avatar variant="sprite" className="orch-mon inline-flex align-middle" size={named ? (String(named) as `${typeof named}`) : "default"} style={style} title={label} data-mon={m?.name ?? ""} data-theme={frames ? "digimon" : undefined}>
       <style href={styleHref("orch-mon", MON_CSS)} precedence="default">
         {MON_CSS}
       </style>
-      {m && moving && still && failed !== moving ? (
+      {m && frames && failed !== sprite ? (
+        <>
+          <style href={styleHref("orch-mon-digimon", DIGIMON_CSS)} precedence="default">
+            {DIGIMON_CSS}
+          </style>
+          {frames.map((src, frame) => (
+            <img key={src} src={src} alt={frame === 0 ? m.name : ""} aria-hidden={frame === 1 ? true : undefined} width={box} height={box} loading="lazy" decoding="async" draggable={false} style={{ animationDelay: `${-(m.dex % 7) * 0.43}s, ${-(m.dex % 7) * 0.43 - frame * 0.5}s` }} onError={() => setFailed(frames[0])} />
+          ))}
+        </>
+      ) : m && moving && still && failed !== sprite ? (
         <picture>
           <source srcSet={still} media="(prefers-reduced-motion: reduce)" />
           {/* each sprite bobs on its own phase, so a list doesn't move in step */}

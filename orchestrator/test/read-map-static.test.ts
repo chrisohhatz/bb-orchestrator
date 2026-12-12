@@ -182,6 +182,6 @@ test("the walk finds what it must: a card's PR, a wait's PR, a persona's XP", ()
   const ix = index();
   assert.match(reach(ix, "needsYou").get("prs") ?? "", /server\.ts:card > Engine\.prByUrl/);
   assert.match(reach(ix, "board").get("prs") ?? "", /Engine\.waitPr > Engine\.prByUrl/);
-  assert.match(reach(ix, "projects").get("xp") ?? "", /Engine\.personaOf > Engine\.xpOf/);
+  assert.match(reach(ix, "projects").get("xp") ?? "", /Engine\.(personaOf|presentAgent) > Engine\.xpOf/);
   assert.ok(reach(ix, "feed").has("lead_status"), "core/feed.ts's own queries");
 });

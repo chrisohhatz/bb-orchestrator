@@ -21,7 +21,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { extname, isAbsolute, sep } from "node:path";
 import { type Db, isOpen, migrate, prepareHinted, tx } from "./db.ts";
-import { MON_POOLS, baseOf, builtInMon, familyThreads, formAt, levelFor, monByName, pickMon, pickPackThread, pickType, setPackLines, shownStage, specialtyLines, typeFamily, type Mon, type MonType, type PackLine } from "../mons.ts";
+import type { MonTheme } from "../digimon.ts";
+import { MON_POOLS, baseOf, builtInMon, familyThreads, formAt, levelFor, monByName, pickMon, pickPackThread, pickType, setPackLines, shownStage, specialtyLines, themedFormAt, typeFamily, type Mon, type MonType, type PackLine } from "../mons.ts";
 import { agentPersona, assignPersonas, type AgentPersona, type Persona, type PersonaPack } from "../personas.ts";
 import { blocksSchema, pointsSchema, type Block, type Point } from "../blocks.ts";
 import { ownerWords, type OwnerWords } from "./owner.ts";
@@ -163,6 +164,7 @@ export interface Settings {
   owner: string; // the ownerName setting: how agents' messages name the owner ("" = "the owner")
   // Off: agents still get a Pokémon in the database, so switching on shows it, but every Agent handed out has mon null.
   pokemon: boolean;
+  monTheme: MonTheme;
   batchInbox: boolean; // off is per-message delivery
   inboxDebounceMs: number;
   // A lead's least time between two inbox wakes; 0 is off.
@@ -173,7 +175,7 @@ export interface Settings {
   // none is set. Picks follow a loaded pack whatever the pokemon setting; what shows needs pokemon on too.
   personas?: PersonaPack | { error: string } | null;
 }
-export const DEFAULT_SETTINGS: Settings = { escalateMs: 5 * 60_000, timeoutPlanRule: "", resendMs: 10 * 60_000, owner: "", pokemon: false, batchInbox: true, inboxDebounceMs: 2000, inboxGapMs: 120_000, inboxSteerAfterMs: 180_000, personas: null };
+export const DEFAULT_SETTINGS: Settings = { escalateMs: 5 * 60_000, timeoutPlanRule: "", resendMs: 10 * 60_000, owner: "", pokemon: false, monTheme: "pokemon", batchInbox: true, inboxDebounceMs: 2000, inboxGapMs: 120_000, inboxSteerAfterMs: 180_000, personas: null };
 // Hard ceiling grace past escalateMs so a dead or stopped CoS still escalates cards to the owner.
 export const TRIAGE_CEILING_GRACE_MS = 15 * 60_000;
 const packOf = (x: Settings["personas"]): PersonaPack | null => (x && !("error" in x) ? x : null);
@@ -215,6 +217,7 @@ export interface Ports {
   /** One PR by URL with its size (gh pr view, read-only). Throws or comes back unavailable when no machine can read it. */
   readPr?(url: string, signal?: AbortSignal): Promise<PrResult | null>;
   releaseHostOfflineWake?(a: Agent, queuedMessageId: string, onConnected: () => boolean): Promise<HostOfflineReleaseResult>;
+  ackForThem?(threadId: string): string | null;
   log(msg: string): void;
 }
 
@@ -314,7 +317,7 @@ interface AgentRow {
   stage?: string | null;
   stage_at?: number | null;
 }
-const toAgent = (r: AgentRow, pokemon: boolean): Agent => ({
+const toAgent = (r: AgentRow, pokemon: boolean, theme: MonTheme, level: number): Agent => ({
   threadId: r.thread_id,
   address: r.address,
   role: r.role as Role,
@@ -324,7 +327,7 @@ const toAgent = (r: AgentRow, pokemon: boolean): Agent => ({
   idleAt: r.idle_at,
   activeAt: r.active_at ?? null,
   environmentId: r.environment_id ?? null,
-  mon: pokemon ? (r.mon ?? null) : null,
+  mon: pokemon ? (theme === "digimon" ? themedFormAt(r.mon, level, theme)?.name ?? null : r.mon ?? null) : null,
   monPin: pokemon && r.mon_stage != null && r.mon_stage_level != null ? { stage: r.mon_stage, level: r.mon_stage_level } : null,
   flags: r.flags ?? "",
   stage: r.stage === "planning" ? "planning" : null,
@@ -1029,6 +1032,11 @@ export class Engine {
 
   /** An agent's form at a level: its line's, or the stage it keeps (StagePin). */
   formOf(a: Agent, level: number): Mon | null {
+    if (!this.settings.pokemon || !a.mon) return null;
+    if (this.settings.monTheme === "digimon") {
+      const raw = this.db.prepare(`SELECT mon FROM agents WHERE thread_id = ? AND retired_at IS NULL`).get(a.threadId) as { mon: string | null } | undefined;
+      return themedFormAt(raw?.mon, level, "digimon");
+    }
     return formAt(a.mon, level, a.monPin);
   }
 
@@ -1082,11 +1090,6 @@ export class Engine {
   /** Leads are people: the pokemon setting is on and a pack is loaded. Their Pokémon is hidden then. */
   private get leadsArePeople(): boolean {
     return this.settings.pokemon && !!this.pack;
-  }
-
-  private toAgent(r: AgentRow): Agent {
-    const a = toAgent(r, this.settings.pokemon);
-    return this.leadsArePeople && a.role === "lead" ? { ...a, mon: null, monPin: null } : a;
   }
 
   /**
@@ -1188,24 +1191,30 @@ export class Engine {
   }
 
 
+  private presentAgent(row: AgentRow): Agent {
+    const { pokemon, monTheme } = this.settings;
+    const a = toAgent(row, pokemon, monTheme, pokemon && monTheme === "digimon" ? this.xpOf(row.address).level : 1);
+    return this.leadsArePeople && a.role === "lead" ? { ...a, mon: null, monPin: null } : a;
+  }
+
   agentByThread(threadId: string): Agent | null {
     const r = this.db.prepare(`SELECT * FROM agents WHERE thread_id = ? AND retired_at IS NULL`).get(threadId) as AgentRow | undefined;
-    return r ? this.toAgent(r) : null;
+    return r ? this.presentAgent(r) : null;
   }
 
   /** A thread's agent, retired ones too (the newest role it had). */
   agentByThreadEver(threadId: string): Agent | null {
     const r = this.db.prepare(`SELECT * FROM agents WHERE thread_id = ? ORDER BY created_at DESC LIMIT 1`).get(threadId) as AgentRow | undefined;
-    return r ? this.toAgent(r) : null;
+    return r ? this.presentAgent(r) : null;
   }
 
   agentByAddress(address: string): Agent | null {
     const r = this.db.prepare(`SELECT * FROM agents WHERE address = ? AND retired_at IS NULL`).get(address) as AgentRow | undefined;
-    return r ? this.toAgent(r) : null;
+    return r ? this.presentAgent(r) : null;
   }
 
   agents(): Agent[] {
-    return (this.db.prepare(`SELECT * FROM agents WHERE retired_at IS NULL ORDER BY created_at`).all() as AgentRow[]).map((r) => this.toAgent(r));
+    return (this.db.prepare(`SELECT * FROM agents WHERE retired_at IS NULL ORDER BY created_at`).all() as AgentRow[]).map((r) => this.presentAgent(r));
   }
 
   agentsToCheck(): Agent[] {
@@ -1213,7 +1222,7 @@ export class Engine {
       a.role = 'thread' AND a.retirement_kind IN ('missing','observed_archive')
       AND NOT EXISTS (SELECT 1 FROM agents b WHERE b.address = a.address AND b.rowid > a.rowid)
       AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.slug = a.project AND p.archived_at IS NOT NULL)
-    ) ORDER BY a.created_at`).all() as AgentRow[]).map((r) => this.toAgent(r));
+    ) ORDER BY a.created_at`).all() as AgentRow[]).map((r) => this.presentAgent(r));
   }
 
   /**
@@ -1338,7 +1347,7 @@ export class Engine {
       const was = this.formOf(a, before.level);
       const now = this.formOf(a, after.level);
       if (was && now && was.name !== now.name)
-        this.boardAdd("notice", a.address, a.project, `${was.name} evolved into ${now.name}!`, `${a.address} reached level ${after.level}.`, threadId);
+        this.boardAdd("notice", a.address, a.project, `${was.name} evolved into ${now.name}!`, `${a.address} reached level ${after.level}.\nmon-evolution:${(this.db.prepare(`SELECT mon FROM agents WHERE thread_id = ? AND retired_at IS NULL`).get(threadId) as { mon: string }).mon}:${before.level}:${after.level}:${a.monPin?.stage ?? ""}:${a.monPin?.level ?? ""}`, threadId);
       if (after.level !== before.level) this.ports.changed();
       return after.level;
     });
@@ -1384,9 +1393,10 @@ export class Engine {
    */
   monForStart(role: Role, project: string | null): string | null {
     if (!this.settings.pokemon || (role === "lead" && this.pack)) return null; // with a pack, a lead is a person
-
-    const old = this.agentByAddress(addressFor(role, role === "lead" ? project : null));
-    return this.nextMon(role, old?.status === "archived" ? old.threadId : null, project, false);
+    const address = addressFor(role, role === "lead" ? project : null);
+    const old = this.agentByAddress(address);
+    const base = this.nextMon(role, old?.status === "archived" ? old.threadId : null, project, false);
+    return this.settings.monTheme === "digimon" ? themedFormAt(base, this.xpOf(address).level, "digimon")?.name ?? null : base;
   }
 
   /**
@@ -1750,6 +1760,7 @@ export class Engine {
         log: (text) => this.ports.log(text),
         dead: (recipient, token, note) => this.wakeDead(recipient, note, token),
         releaseHostOfflineWake: this.ports.releaseHostOfflineWake,
+        ackForThem: (a) => this.ports.ackForThem?.(a.threadId) ?? null,
         paused,
       });
       // A pass waits on each delivery; a deadline or a wake that came due meanwhile was judged with the time from before
@@ -5293,7 +5304,28 @@ export class Engine {
       body: r.body,
       ref: r.ref,
       at: r.at,
-    }));
+    })).flatMap((row) => this.presentEvolution(row));
+  }
+
+  private presentEvolution(row: BoardRow): BoardRow[] {
+    if (row.kind !== "notice") return [row];
+    const metadata = /\nmon-evolution:([^:\n]+):(\d+):(\d+):(\d*):(\d*)$/.exec(row.body);
+    const legacy = /^(.+) evolved into (.+)!$/.exec(row.title);
+    const reached = /^.+ reached level (\d+)\.$/.exec(row.body);
+    if (!metadata && !(legacy && reached && formAt(legacy[1], 1))) return [row];
+    if (!this.settings.pokemon) return [];
+    if (!metadata) {
+      if (this.settings.monTheme === "pokemon") return [row];
+      const form = themedFormAt(baseOf(legacy![1]!), Number(reached![1]), "digimon");
+      return form ? [{ ...row, title: `${form.name} reached level ${reached![1]}.` }] : [];
+    }
+    const body = row.body.slice(0, metadata.index);
+    if ((this.settings.monTheme === "digimon") === (monByName(legacy?.[1])?.theme === "digimon")) return [{ ...row, body }];
+    const pin = metadata[4] && metadata[5] ? { stage: Number(metadata[4]), level: Number(metadata[5]) } : null;
+    const was = themedFormAt(metadata[1], Number(metadata[2]), this.settings.monTheme, pin);
+    const now = themedFormAt(metadata[1], Number(metadata[3]), this.settings.monTheme, pin);
+    if (!was || !now || was.name === now.name) return [];
+    return [{ ...row, title: `${was.name} evolved into ${now.name}!`, body }];
   }
 
   /** The title of the last report an address filed (orch_report), for the Projects tab's lanes. */
@@ -6563,7 +6595,7 @@ export class Engine {
       )
       .all(this.now() - graceMs) as AgentRow[];
     for (const r of rows) {
-      const a = this.toAgent(r);
+      const a = this.presentAgent(r);
       this.db.prepare(`UPDATE agents SET flags = trim(flags || ',unplanned', ',') WHERE thread_id = ?`).run(a.threadId);
       this.boardAdd("unplanned", "orchestrator", a.project, `${a.address} started without a plan card`, `Thread ${a.threadId} was started outside orch_spawn_thread. It works as usual; this is the record.`, a.threadId);
       if (this.agentByAddress(`lead:${a.project}`)) this.put({ recipient: `lead:${a.project}`, sender: "orchestrator", kind: "notice", ref: a.threadId, body: `${a.address} was started without an approved plan card; it is flagged on the board. Start threads with orch_spawn_thread from an approved plan.`, needsAck: false });
@@ -6792,7 +6824,7 @@ export class Engine {
    * for the project page), or the owner has read the thread since its last report. The role is retired; the caller then archives the thread
    * and its handoff predecessors.
    */
-  resolve(lead: Agent, to: string, facts: { holder: string | null; prMerged: boolean; prClosed?: boolean; lastReadAt: number | null; worktree?: Verdict; handedOff?: HandedOffIn | null }): string {
+  resolve(lead: Agent, to: string, facts: { holder: string | null; prMerged: boolean; prClosed?: boolean; prState?: string; lastReadAt: number | null; worktree?: Verdict; handedOff?: HandedOffIn | null; report?: string }): string {
     if (lead.role !== "lead") throw new EngineError("forbidden", "only a lead resolves threads");
     const holderChanged = () => new EngineError("conflict", `${to}'s holder changed while resolving it. Check the current thread before trying again.`);
     const t = this.agentByAddress(to);
@@ -6813,19 +6845,30 @@ export class Engine {
     if (!w) throw new EngineError("bad_state", `${to}'s worktree state is unknown`);
     if (!w.clean) throw new EngineError("bad_state", `${to}'s worktree isn't clean: ${w.why}. Have the thread commit and merge or push, then resolve`);
     const off = facts.handedOff ? handedOffOf(facts.handedOff) : null;
+    const { report, prState } = facts;
+    if (report !== undefined && !off) {
+      if (prState === "open" || prState === "draft") {
+        throw new EngineError("bad_state", `${to} has an open PR. With report=, its PR must be merged or closed, or you must pass handed_off`);
+      }
+      if (prState !== "absent" && prState !== "merged" && prState !== "closed") {
+        throw new EngineError("bad_state", `${to}'s PR state couldn't be confirmed. With report=, it must have no PR, a merged or closed PR, or handed_off`);
+      }
+    }
     let why: string;
     if (facts.prMerged) why = "its PR is merged";
     else if (w.inBase) {
       // a branch with no commits of its own also reads as "in main": the thread must have reported its work
-      if (this.lastReportAt(to) === null) throw new EngineError("bad_state", `${to} has no report: it reports with orch_report first`);
+      if (report === undefined && this.lastReportAt(to) === null) throw new EngineError("bad_state", `${to} has no report: it reports with orch_report first`);
       why = w.why;
     } else if (facts.prClosed) {
       // closed without merging (dropped, or landed another way): the thread's report says which; nothing waits on the PR
-      if (this.lastReportAt(to) === null) throw new EngineError("bad_state", `${to}'s PR was closed and it has no report: it reports with orch_report first`);
+      if (report === undefined && this.lastReportAt(to) === null) throw new EngineError("bad_state", `${to}'s PR was closed and it has no report: it reports with orch_report first`);
       why = "its PR was closed without merging and it has reported";
     } else if (off) {
       // the PR stays open, but it is someone else's now: the project page lists it under Handed off
       why = `its open PR is handed off to ${off.owner}`;
+    } else if (report !== undefined) {
+      why = "its lead supplied its final report";
     } else {
       const rep = this.lastReportAt(to);
       if (rep === null) throw new EngineError("bad_state", `${to} has no merged PR and no report: it reports with orch_report first`);
@@ -6834,6 +6877,10 @@ export class Engine {
     }
     tx(this.db, () => {
       if (this.agentByAddress(to)?.threadId !== facts.holder) throw holderChanged();
+      if (report !== undefined) {
+        const title = report.trim().split(/[\r\n]/, 1)[0]!.trim().slice(0, 120) || "Final report";
+        this.boardAdd("report", t.address, t.project, title, report, null);
+      }
       this.retire(t.threadId);
       this.event({ kind: "resolve", project: t.project, address: t.address, threadId: t.threadId, value: why, ...(off ? { ref: off.pr, note: off.owner } : {}) });
       if (off)
@@ -6851,7 +6898,7 @@ export class Engine {
   missingHolder(address: string): Agent | null {
     const r = this.db.prepare(`SELECT * FROM agents a WHERE a.address = ? AND a.role = 'thread' AND a.retirement_kind = 'missing'
       AND NOT EXISTS (SELECT 1 FROM agents b WHERE b.address = a.address AND (b.rowid > a.rowid OR b.retired_at IS NULL))`).get(address) as AgentRow | undefined;
-    return r ? this.toAgent(r) : null;
+    return r ? this.presentAgent(r) : null;
   }
 
   /**

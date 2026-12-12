@@ -43,6 +43,7 @@ function bbCore() {
     metadata: [] as Record<string, any>[],
     hang: null as string | null,
     stopped: [] as string[],
+    updates: [] as Record<string, any>[],
     envReads: 0,
   };
   return { root, projects, repo, db, state };
@@ -72,7 +73,7 @@ async function boot(core: ReturnType<typeof bbCore>, settings: Record<string, un
       models: async () => ({
         modelLoadError: null,
         permissionCeiling: "full",
-        providers: [{ id: "codex", available: true, capabilities: { permissionModes: ["auto", "full"] } }, { id: "claude-code", available: true, capabilities: { permissionModes: ["auto", "full"] } }],
+        providers: [{ id: "codex", available: true, capabilities: { permissionModes: ["auto", "full"] } }, { id: "claude-code", available: true, capabilities: { permissionModes: ["auto", "full"] } }, { id: "acp-ember", available: true, capabilities: { permissionModes: ["accept-edits", "full"] } }],
         models: [{ id: "gpt-6-astra", model: "gpt-6-astra", isDefault: true, defaultReasoningEffort: "medium", reasoningDiscovery: "known", supportedReasoningEfforts: [{ reasoningEffort: "high" }, { reasoningEffort: "medium" }] }],
       }),
     },
@@ -114,7 +115,7 @@ async function boot(core: ReturnType<typeof bbCore>, settings: Record<string, un
         state.metadata.push(p);
         return {};
       },
-      update: async () => ({}),
+      update: async (u: Record<string, any>) => (state.updates.push(u), {}),
       get: async ({ threadId }: { threadId: string }) => state.threads.get(threadId) ?? { id: threadId, projectId: "bbp-1", environmentId: "env-lead", status: "idle", archivedAt: null, parentThreadId: null },
       list: async () => [],
     },
@@ -231,6 +232,42 @@ test("every create site sends a key on a capable core: plan, CLI, lead start and
   assert.match(keys[3]!, KEY("thread:alpha:1"));
   assert.equal(new Set(keys).size, 4);
   assert.equal(s.engine.agentByAddress("thread:alpha:1")!.threadId, "T-4", "the successor holds the address");
+});
+
+test("a handoff takes a profile, so a thread can move to an ACP provider such as Ember", async () => {
+  const core = bbCore();
+  const s = await boot(core);
+  const { lead, plan } = approvedPlan(s.engine);
+  assert.ok((await s.call("orch_spawn_thread", { plan, title: "Worker", prompt: "Do it." }, lead.threadId)).ok);
+  assert.ok((await s.call("orch_profiles", { action: "set_profile", name: "ember", provider: "acp-ember", model: "gpt-6-astra" }, "T-cos")).ok);
+  writeFileSync(join(core.repo, "handoff-2026-12-10.md"), "# handoff\n");
+  const handed = await s.call("orch_handoff", { to: "thread:alpha:1", file: "handoff-2026-12-10.md", profile: "ember" }, lead.threadId);
+  assert.ok(handed.ok, handed.text);
+  const last = core.state.spawns.at(-1)!;
+  assert.equal(last.providerId, "acp-ember");
+  assert.equal(last.model, "gpt-6-astra");
+  assert.match(handed.text, /on acp-ember/);
+  assert.match(last.prompt as string, /bb thread tell T-lead/);
+  const neither = await s.call("orch_handoff", { to: "thread:alpha:1", file: "handoff-2026-12-10.md" }, lead.threadId);
+  assert.equal(neither.ok, false, "a handoff needs a provider or a profile");
+});
+
+test("a thread spawned on an ACP provider is told to ask its lead with bb thread tell, and stays on stuck notifications", async () => {
+  const core = bbCore();
+  const s = await boot(core);
+  const { lead, plan } = approvedPlan(s.engine, 2);
+  assert.ok((await s.call("orch_profiles", { action: "set_profile", name: "ember", provider: "acp-ember", model: "gpt-6-astra" }, "T-cos")).ok);
+  const r = await s.call("orch_spawn_thread", { plan, title: "Worker", prompt: "Do it.", profile: "ember" }, lead.threadId);
+  assert.ok(r.ok, r.text);
+  const sp = core.state.spawns.at(-1)!;
+  assert.equal(sp.providerId, "acp-ember");
+  assert.equal(sp.parentNotifications, "stuck");
+  assert.match(sp.prompt as string, /under 400 characters/);
+  assert.match(sp.prompt as string, /^Do it\./);
+  assert.match(sp.prompt as string, new RegExp(`bb thread tell ${lead.threadId}`));
+  const plain = await s.call("orch_spawn_thread", { plan, title: "Second", prompt: "Do it." }, lead.threadId);
+  assert.ok(plain.ok, plain.text);
+  assert.doesNotMatch(core.state.spawns.at(-1)!.prompt as string, /bb thread tell/);
 });
 
 test("a lost create reply answers pending; a restart replays the same key and body, and one thread holds the role", async () => {

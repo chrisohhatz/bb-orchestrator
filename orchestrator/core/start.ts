@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import type { MonTheme } from "../digimon.ts";
 import { EngineError } from "./model.ts";
 import { SLUG as SLUG_RE } from "./memory.ts";
 import { personaSentence } from "../personas.ts";
@@ -82,13 +83,13 @@ export const BRIEF_VARS: Record<BriefName, readonly string[]> = {
  * The brief's {pokemon}: a sentence naming the agent's Pokémon, followed by a space, or nothing when it has none
  * (the pokemon setting is off: Engine.monForStart gives null).
  */
-export const pokemonSentence = (mon: string | null): string => (mon ? `Your Pokémon is ${mon}. ` : "");
+export const pokemonSentence = (mon: string | null, theme: MonTheme = "pokemon"): string => (mon ? `Your ${theme === "digimon" ? "Digimon" : "Pokémon"} is ${mon}. ` : "");
 
 /**
  * The brief's {pokemon} with the personas hook (personas.ts): an agent with a persona is told who it is ("You are Pilot
  * Vesna. ", with the partner for the CoS and the Steward) instead of its Pokémon; any other, as pokemonSentence.
  */
-export const introSentence = (mon: string | null, persona: { name: string; title: string; partner: string | null } | null): string => (persona ? personaSentence(persona) : pokemonSentence(mon));
+export const introSentence = (mon: string | null, persona: { name: string; title: string; partner: string | null } | null, theme: MonTheme = "pokemon"): string => (persona ? personaSentence(persona) : pokemonSentence(mon, theme));
 
 /** Path equality for a bb project source: trailing slashes don't count. */
 export const samePath = (a: string, b: string) => a.replace(/\/+$/, "") === b.replace(/\/+$/, "");
@@ -99,6 +100,7 @@ export type StartedBy = "person" | "cos";
 /** What startLead needs from the server: the engine's checks, the folders, bb's project lookup and the spawn. */
 export type LeadStartPorts = {
   engine: {
+    settings?: { monTheme: MonTheme };
     checkStart(role: "lead", project: string): string;
     monForStart(role: "lead", project: string): string | null;
     personaForStart?(role: "lead", project: string): { name: string; title: string; partner: string | null } | null;
@@ -152,7 +154,7 @@ export function leadBrief(p: Omit<LeadStartPorts, "bbProject" | "spawn">, slug: 
 
 export async function startLead(p: LeadStartPorts, slug: string) {
   const address = p.engine.checkStart("lead", slug);
-  const { folder, repo, prompt } = leadBrief(p, slug, address, introSentence(p.engine.monForStart("lead", slug), p.engine.personaForStart?.("lead", slug) ?? null));
+  const { folder, repo, prompt } = leadBrief(p, slug, address, introSentence(p.engine.monForStart("lead", slug), p.engine.personaForStart?.("lead", slug) ?? null, p.engine.settings?.monTheme));
   const { projectId, hostId } = await p.bbProject(repo.path);
   p.engine.checkStart("lead", slug); // The project can be put on hold during project lookup.
   return p.spawn({ slug, address, projectId, hostId, folder, prompt: p.engine.project(slug)?.archivedAt ? restorePrompt(prompt, folder) : prompt });

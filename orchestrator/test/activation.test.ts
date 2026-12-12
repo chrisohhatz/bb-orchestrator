@@ -29,7 +29,7 @@ function fakeHost(failAt: "cli" | null, hangSdk = false) {
   const projects = join(root, "projects");
   liveProject(projects, "demo");
   const db = Object.assign(new DatabaseSync(join(root, "data.db")), { name: join(root, "data.db") });
-  const rec = { services: new Map<string, Service>(), dispose: [] as (() => unknown)[], published: 0, logs: [] as string[] };
+  const rec = { services: new Map<string, Service>(), dispose: [] as (() => unknown)[], published: 0, logs: [] as string[], settings: {} as Record<string, any>, schema: {} as Record<string, any>, settingsChanged: (_next: any) => {}, rpc: {} as Record<string, any> };
   const noop: any = new Proxy(function () {}, { get: (_t, k) => (k === "then" ? undefined : noop), apply: () => noop });
   const hanging: any = new Proxy(function () {}, { get: (_t, k) => (k === "then" ? undefined : hanging), apply: () => new Promise(() => {}) });
   const bb: any = new Proxy(
@@ -42,11 +42,16 @@ function fakeHost(failAt: "cli" | null, hangSdk = false) {
             define: (schema: Record<string, { default: unknown }>) => {
               const v: any = Object.fromEntries(Object.entries(schema).map(([key, d]) => [key, d.default]));
               Object.assign(v, { stateDir: join(root, "state"), projectsDir: projects, memoryConfig: "", diskPath: root });
-              return { get: async () => v, onChange: () => {} };
+              if (schema.monTheme) {
+                rec.schema = schema;
+                rec.settings = v;
+              }
+              return { get: async () => v, onChange: (listener: (next: any) => void) => { if (schema.monTheme) rec.settingsChanged = listener; } };
             },
           };
+        if (k === "rpc") return { register: (_contract: unknown, handlers: Record<string, any>) => { Object.assign(rec.rpc, handlers); } };
         if (k === "storage") return { database: () => db, kv: noop };
-        if (k === "sdk" && hangSdk) return hanging;
+        if (k === "sdk") return hangSdk ? hanging : new Proxy(noop, { get: (_target, key) => key === "threads" ? new Proxy(noop, { get: (_threads, method) => method === "get" || method === "context" ? async () => null : noop }) : noop });
         if (k === "background") return { service: (name: string, s: Service) => rec.services.set(name, s) };
         if (k === "onDispose") return (h: () => unknown) => rec.dispose.push(h);
         if (k === "realtime") return { publish: () => rec.published++, subscribe: noop };
@@ -137,4 +142,38 @@ test("the clock stops at once while a bb call never answers", async () => {
   stop.abort();
   const stopped = await Promise.race([clock.then(() => true), new Promise<boolean>((r) => setTimeout(() => r(false), 1_000))]);
   assert.equal(stopped, true, "the clock settles within a second of its stop, not when the call answers");
+});
+
+test("changing mon settings updates the server RPCs without a restart", async () => {
+  const h = fakeHost(null);
+  roots.push(h.root);
+  await plugin(h.bb);
+  assert.equal(h.rec.schema.monTheme.type, "select");
+  assert.equal(h.rec.schema.monTheme.default, "pokemon");
+  assert.deepEqual(h.rec.schema.monTheme.options, ["pokemon", "digimon"]);
+  assert.equal(h.rec.schema.monTheme.experimental_schema.safeParse("other").success, false);
+  const e = new Engine(h.db as never, {
+    now: () => 1, deliver: async () => ({ delivery: "sent" }),
+    mirror: () => {}, changed: () => {}, log: () => {},
+  });
+  e.register("T-cos", "cos", null);
+  e.register("T-st", "steward", null);
+  e.register("T-lead", "lead", "demo");
+  e.register("T-thread", "thread", "demo", "T-lead");
+  const stored = h.db.prepare("SELECT thread_id, mon FROM agents ORDER BY thread_id").all();
+  const read = async () => ({ board: h.rec.rpc.board(), projects: h.rec.rpc.projects(), agents: await h.rec.rpc.agents() });
+  const change = (pokemon: boolean, monTheme: string) => h.rec.settingsChanged({ ...h.rec.settings, pokemon, monTheme });
+  assert.ok((await read()).agents.every((a: { mon: string | null }) => a.mon === null));
+  change(true, "digimon");
+  const themed = await read();
+  assert.ok(themed.agents.every((a: { mon: string }) => a.mon && !/Rayquaza|Regigigas/.test(a.mon)));
+  assert.ok(themed.board.agents.every((a: { mon: string }) => a.mon));
+  assert.equal(themed.projects.find((p: { slug: string }) => p.slug === "demo").lead.mon, themed.agents.find((a: { role: string }) => a.role === "lead").mon);
+  change(false, "digimon");
+  assert.ok((await read()).agents.every((a: { mon: string | null }) => a.mon === null));
+  change(true, "pokemon");
+  assert.deepEqual((await read()).agents.map((a: { mon: string }) => a.mon).sort(), stored.map((r) => r.mon).sort());
+  assert.deepEqual(h.db.prepare("SELECT thread_id, mon FROM agents ORDER BY thread_id").all(), stored);
+  for (const dispose of h.rec.dispose.reverse()) await dispose();
+  h.db.close();
 });
