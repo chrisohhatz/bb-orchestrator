@@ -4,7 +4,7 @@ import { get as httpsGet } from "node:https";
 import { cpus } from "node:os";
 import { promisify } from "node:util";
 import { join } from "node:path";
-import { classifyPoolSlot, cpuDelta, cpuPercent, flagLargest, parseCpuTimes, parseDf, parseDocker, parseDuOutput, parseFrozenLines, parseLaneReceipt, parseLaunched, parseLoadavg, parseMeminfo, parsePool, parseProcStat, parseQaRuns, parseVmstat, pickServingReceipt, pickSizeJob, parseWrapperLine, rowsStateFromSignal, swapRatePerSecond } from "./parse.ts";
+import { classifyPoolSlot, cpuDelta, cpuPercent, flagLargest, inSlotDir, parseCpuTimes, parseDf, parseDocker, parseDuOutput, parseFrozenLines, parseLaneReceipt, parseLaunched, parseLoadavg, parseMeminfo, parsePool, parseProcStat, parseQaRuns, parseVmstat, pickServingReceipt, pickSizeJob, parseWrapperLine, rowsStateFromSignal, swapRatePerSecond } from "./parse.ts";
 import type { HostSnapshot } from "../host-contract.ts";
 
 const run = promisify(execFile);
@@ -125,8 +125,8 @@ async function sampleSlotProcesses(slotPaths: string[]): Promise<Map<string, Slo
     let pidNames: string[] = [];
     try { pidNames = await readdir("/proc"); } catch { pidNames = []; }
     const pids = pidNames.filter((n) => /^\d+$/.test(n)).slice(0, 9000);
-    for (let i = 0; i < pids.length; i += 100) {
-      await Promise.all(pids.slice(i, i + 100).map(async (name) => {
+    for (let i = 0; i < pids.length; i += 256) {
+      await Promise.all(pids.slice(i, i + 256).map(async (name) => {
         const pid = Number(name);
         const [cwd, statText] = await Promise.all([
           readlink(join("/proc", name, "cwd")).catch(() => ""),
@@ -136,12 +136,12 @@ async function sampleSlotProcesses(slotPaths: string[]): Promise<Map<string, Slo
         if (parsed && cwd) first.set(pid, { pid, ppid: parsed.ppid, ticks: parsed.utimePlusStime, cwd, comm: parsed.comm });
       }));
     }
-    const inSlot = (cwd: string) => slotPaths.some((path) => cwd === path || cwd.startsWith(path + "/"));
+    const inSlot = (cwd: string) => slotPaths.some((path) => inSlotDir(cwd, path));
     const slotPids = [...first.values()].filter((proc) => inSlot(proc.cwd));
     await sleep(1000);
     const byPath = new Map<string, SlotProcAgg>();
     for (const proc of slotPids) {
-      const path = slotPaths.find((candidate) => proc.cwd === candidate || proc.cwd.startsWith(candidate + "/"))!;
+      const path = slotPaths.find((candidate) => inSlotDir(proc.cwd, candidate))!;
       const after = parseProcStat(await readFile(join("/proc", String(proc.pid), "stat"), "utf8").catch(() => ""));
       const cpu = after ? cpuPercent(proc.ticks, after.utimePlusStime, 1, 100) : 0;
       const status = await readFile(join("/proc", String(proc.pid), "status"), "utf8").catch(() => "");
@@ -156,7 +156,7 @@ async function sampleSlotProcesses(slotPaths: string[]): Promise<Map<string, Slo
     for (const [path, agg] of byPath) {
       agg.top = agg.top.sort((a, b) => b.cpuPct - a.cpuPct).slice(0, 3);
       const threads = new Set<string>();
-      for (const proc of slotPids.filter((candidate) => candidate.cwd === path || candidate.cwd.startsWith(candidate + "/"))) {
+      for (const proc of slotPids.filter((candidate) => inSlotDir(candidate.cwd, path))) {
         let current: ProcInfo | undefined = proc;
         for (let hop = 0; current && hop < 8; hop++) {
           const cmdline = await readFile(join("/proc", String(current.pid), "cmdline"), "utf8").catch(() => "");
@@ -168,8 +168,7 @@ async function sampleSlotProcesses(slotPaths: string[]): Promise<Map<string, Slo
     }
     procSampleCache = byPath;
     procSampleAt = Date.now();
-    procSamplePromise = null;
-  })();
+  })().finally(() => { procSamplePromise = null; });
   await procSamplePromise;
   return procSampleCache;
 }

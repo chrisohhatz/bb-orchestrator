@@ -330,3 +330,7 @@ export function pickSizeJob(entries: Array<{ path: string; atMs: number | null }
   }
   return best?.path ?? null;
 }
+
+export function inSlotDir(cwd: string, path: string): boolean {
+  return cwd === path || cwd.startsWith(path + "/");
+}
