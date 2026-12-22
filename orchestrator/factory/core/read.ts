@@ -106,15 +106,17 @@ async function sampleSlotProcesses(slotPaths: string[]): Promise<Map<string, Slo
     let pidNames: string[] = [];
     try { pidNames = await readdir("/proc"); } catch { pidNames = []; }
     const pids = pidNames.filter((n) => /^\d+$/.test(n)).slice(0, 9000);
-    await Promise.all(pids.map(async (name) => {
-      const pid = Number(name);
-      const [cwd, statText] = await Promise.all([
-        readlink(join("/proc", name, "cwd")).catch(() => ""),
-        readFile(join("/proc", name, "stat"), "utf8").catch(() => ""),
-      ]);
-      const parsed = parseProcStat(statText);
-      if (parsed && cwd) first.set(pid, { pid, ppid: parsed.ppid, ticks: parsed.utimePlusStime, cwd, comm: parsed.comm });
-    }));
+    for (let i = 0; i < pids.length; i += 100) {
+      await Promise.all(pids.slice(i, i + 100).map(async (name) => {
+        const pid = Number(name);
+        const [cwd, statText] = await Promise.all([
+          readlink(join("/proc", name, "cwd")).catch(() => ""),
+          readFile(join("/proc", name, "stat"), "utf8").catch(() => ""),
+        ]);
+        const parsed = parseProcStat(statText);
+        if (parsed && cwd) first.set(pid, { pid, ppid: parsed.ppid, ticks: parsed.utimePlusStime, cwd, comm: parsed.comm });
+      }));
+    }
     const inSlot = (cwd: string) => slotPaths.some((path) => cwd === path || cwd.startsWith(path + "/"));
     const slotPids = [...first.values()].filter((proc) => inSlot(proc.cwd));
     await sleep(1000);
@@ -220,18 +222,22 @@ async function readDocker() {
 }
 function fetchLiveSha(): Promise<string | null> {
   return new Promise((resolve) => {
+    let done = false;
+    const finish = (value: string | null) => { if (!done) { done = true; resolve(value); } };
+    const deadline = setTimeout(() => { finish(null); req.destroy(); }, 5000);
     const req = httpsGet(HEALTH_URL, { timeout: 5000 }, (res) => {
-      if (res.statusCode !== 200) { res.resume(); resolve(null); return; }
+      if (res.statusCode !== 200) { res.resume(); clearTimeout(deadline); finish(null); return; }
       let body = "";
       res.setEncoding("utf8");
       res.on("data", (chunk: string) => { body += chunk; });
       res.on("end", () => {
-        try { const parsed = JSON.parse(body) as Record<string, unknown>; resolve(typeof parsed.source_sha === "string" ? parsed.source_sha : null); }
-        catch { resolve(null); }
+        clearTimeout(deadline);
+        try { const parsed = JSON.parse(body) as Record<string, unknown>; finish(typeof parsed.source_sha === "string" ? parsed.source_sha : null); }
+        catch { finish(null); }
       });
     });
-    req.on("timeout", () => { req.destroy(); resolve(null); });
-    req.on("error", () => resolve(null));
+    req.on("timeout", () => { clearTimeout(deadline); req.destroy(); finish(null); });
+    req.on("error", () => { clearTimeout(deadline); finish(null); });
   });
 }
 async function readCloudPreview() {
