@@ -258,7 +258,7 @@ export function PoolGrid({ slots, takenAt, selected, onSelect }: { slots: PoolSl
     s.holder ? `holder ${s.holder}` : "no holder",
     s.branch ? `branch ${s.branch}` : "no branch",
     s.activityAt ? `activity ${fmtET(s.activityAt)} (${fmtAge(Math.max(0, Math.round((takenAt - s.activityAt) / 1000)))} ago)` : "no activity recorded",
-    !s.checkout ? "no checkout" : s.sizeBytes !== null ? `size ${fmtKb(Math.round(s.sizeBytes / 1024))}` : "size pending",
+    !s.checkout ? "no checkout" : s.sizeBytes !== null ? `size ${fmtKb(Math.round(s.sizeBytes / 1024))}${s.sizeAt ? ` · ${fmtAge(Math.max(0, Math.round((takenAt - s.sizeAt) / 1000)))} ago` : ""}` : "size pending",
     s.reason ? `quarantined: ${s.reason}` : "",
   ].filter(Boolean).join("\n");
   const counts = poolStateCounts(slots);

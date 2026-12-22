@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { cpuDelta, groupContainers, parseCpuTimes, parseDf, parseDocker, parseMeminfo, parsePool, attributeSlot, classifyPoolSlot, cpuPercent, etFromRunTime, flagLargest, parseDuOutput, parseProcStat, poolStateCounts, parseLaneReceipt, panelStale, parseUpMinutes, pickServingReceipt, parseVmstat, stackLabel, swapRatePerSecond } from "../core/parse.ts";
+import { cpuDelta, groupContainers, parseCpuTimes, parseDf, parseDocker, parseMeminfo, parsePool, attributeSlot, classifyPoolSlot, pickSizeJob, cpuPercent, etFromRunTime, flagLargest, parseDuOutput, parseProcStat, poolStateCounts, parseLaneReceipt, panelStale, parseUpMinutes, pickServingReceipt, parseVmstat, stackLabel, swapRatePerSecond } from "../core/parse.ts";
 
 test("df -P parses a long device name wrapped onto two lines", () => {
   const text = [
@@ -169,4 +169,13 @@ test("proc stat parse and cpu delta math", () => {
   assert.equal(cpuPercent(300, 500, 2, 100), 100);
   assert.equal(cpuPercent(300, 300, 1, 100), 0);
   assert.equal(parseProcStat("garbage"), null);
+});
+
+test("size job picker takes the oldest stale slot only, never a fresh cached one", () => {
+  const now = Date.parse("2026-12-22T17:00:00Z");
+  const hour = 3600_000;
+  assert.equal(pickSizeJob([{ path: "a", atMs: now - 10 * hour }, { path: "b", atMs: now - 2 * hour }, { path: "c", atMs: now }], now), "a");
+  assert.equal(pickSizeJob([{ path: "a", atMs: now - 30 * 60_000 }, { path: "b", atMs: now - 59 * 60_000 }], now), null);
+  assert.equal(pickSizeJob([{ path: "a", atMs: null }, { path: "b", atMs: now - 5 * hour }], now), "a");
+  assert.equal(pickSizeJob([], now), null);
 });

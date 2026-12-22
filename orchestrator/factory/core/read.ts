@@ -1,10 +1,10 @@
 import { execFile } from "node:child_process";
-import { open, readdir, readFile, readlink, stat } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, readlink, stat, writeFile } from "node:fs/promises";
 import { get as httpsGet } from "node:https";
 import { cpus } from "node:os";
 import { promisify } from "node:util";
 import { join } from "node:path";
-import { classifyPoolSlot, cpuDelta, cpuPercent, flagLargest, parseCpuTimes, parseDf, parseDocker, parseDuOutput, parseFrozenLines, parseLaneReceipt, parseLaunched, parseLoadavg, parseMeminfo, parsePool, parseProcStat, parseQaRuns, parseVmstat, pickServingReceipt, parseWrapperLine, rowsStateFromSignal, swapRatePerSecond } from "./parse.ts";
+import { classifyPoolSlot, cpuDelta, cpuPercent, flagLargest, parseCpuTimes, parseDf, parseDocker, parseDuOutput, parseFrozenLines, parseLaneReceipt, parseLaunched, parseLoadavg, parseMeminfo, parsePool, parseProcStat, parseQaRuns, parseVmstat, pickServingReceipt, pickSizeJob, parseWrapperLine, rowsStateFromSignal, swapRatePerSecond } from "./parse.ts";
 import type { HostSnapshot } from "../host-contract.ts";
 
 const run = promisify(execFile);
@@ -69,27 +69,46 @@ async function readMemory() {
   };
 }
 
-const sizeCache = new Map<string, number>();
-const sizeAttemptAt = new Map<string, number>();
+const SIZE_CACHE_PATH = join(process.env.HOME ?? "/home/ssm-user", ".local", "state", "factory-pool", "sizes.json");
+const sizeMem = new Map<string, { bytes: number; atMs: number }>();
+let sizeLoaded = false;
 let sizeJob: Promise<void> | null = null;
-function kickPoolSizes(paths: string[]): void {
-  if (sizeJob) return;
-  const queue = paths.filter((path) => path.startsWith("/workspace/.worktree-pool/") && !sizeCache.has(path) && Date.now() - (sizeAttemptAt.get(path) ?? 0) > 15 * 60_000);
-  if (!queue.length) return;
+const sizeAttemptAt = new Map<string, number>();
+async function loadSizes(): Promise<void> {
+  if (sizeLoaded) return;
+  sizeLoaded = true;
+  try {
+    const parsed = JSON.parse(await readFile(SIZE_CACHE_PATH, "utf8")) as Record<string, { bytes?: unknown; at?: unknown }>;
+    for (const [path, entry] of Object.entries(parsed)) {
+      if (typeof entry?.bytes === "number" && typeof entry?.at === "number") sizeMem.set(path, { bytes: entry.bytes, atMs: entry.at });
+    }
+  } catch { sizeMem.clear(); }
+}
+async function persistSizes(): Promise<void> {
+  try {
+    await mkdir(join(SIZE_CACHE_PATH, ".."), { recursive: true });
+    await writeFile(SIZE_CACHE_PATH, JSON.stringify(Object.fromEntries([...sizeMem].map(([path, e]) => [path, { bytes: e.bytes, at: e.atMs }]))));
+  } catch { return; }
+}
+function kickPoolSizes(paths: string[], allowDu: boolean): void {
+  if (!allowDu || sizeJob) return;
+  const valid = paths.filter((path) => path.startsWith("/workspace/.worktree-pool/"));
   sizeJob = (async () => {
-    const workers = Array.from({ length: 3 }, async () => {
-      for (let path = queue.shift(); path !== undefined; path = queue.shift()) {
-        sizeAttemptAt.set(path, Date.now());
-        try {
-          const { stdout } = await run("nice", ["-n", "19", "ionice", "-c", "3", "du", "-s", "--block-size=1", "--", path], { timeout: 60_000, maxBuffer: 1024 * 1024 });
-          const parsed = parseDuOutput(String(stdout));
-          const size = parsed.get(path);
-          if (size !== undefined) sizeCache.set(path, size);
-        } catch { sizeCache.delete(path); }
-      }
-    });
-    await Promise.all(workers);
-  })().finally(() => { sizeJob = null; });
+    await loadSizes();
+    for (;;) {
+      const entries = valid.map((path) => ({ path, atMs: sizeAttemptAt.get(path) ?? sizeMem.get(path)?.atMs ?? null }));
+      const next = pickSizeJob(entries, Date.now());
+      if (!next) break;
+      sizeAttemptAt.set(next, Date.now());
+      try {
+        const { stdout } = await run("nice", ["-n", "19", "ionice", "-c", "3", "du", "-s", "--block-size=1", "--", next], { timeout: 60_000, maxBuffer: 1024 * 1024 });
+        const size = parseDuOutput(String(stdout)).get(next);
+        if (size !== undefined) sizeMem.set(next, { bytes: size, atMs: Date.now() });
+      } catch { sizeAttemptAt.set(next, Date.now()); }
+      await persistSizes();
+    }
+    sizeJob = null;
+  })();
 }
 
 type ProcInfo = { pid: number; ppid: number; ticks: number; cwd: string; comm: string };
@@ -172,13 +191,14 @@ async function gitActivityMs(path: string): Promise<number | null> {
   }
   return newest === null ? null : Math.round(newest);
 }
-async function readPool() {
+async function readPool(allowDu: boolean) {
   const [text, info] = await Promise.all([readPoolText(), stat(POOL_PATH)]);
   const raw = JSON.parse(text) as { worktrees?: Array<Record<string, unknown>> };
   const pathBySlot = new Map<number, string>();
   for (const entry of raw.worktrees ?? []) pathBySlot.set(Number(entry.slot), typeof entry.path === "string" ? entry.path : "");
   const parsed = parsePool(text);
-  kickPoolSizes([...pathBySlot.values()]);
+  await loadSizes();
+  kickPoolSizes([...pathBySlot.values()], allowDu);
   const now = Date.now();
   const enriched = [];
   for (const slot of parsed) {
@@ -188,7 +208,8 @@ async function readPool() {
       const gitAt = await gitActivityMs(path);
       if (gitAt !== null && (activityAt === null || gitAt > activityAt)) activityAt = gitAt;
     }
-    enriched.push({ ...slot, path, activityAt, sizeBytes: sizeCache.get(path) ?? null, checkout: path !== "" && (await stat(path).then(() => true, () => false)) });
+    const measured = sizeMem.get(path);
+    enriched.push({ ...slot, path, activityAt, sizeBytes: measured?.bytes ?? null, sizeAt: measured?.atMs ?? null, checkout: path !== "" && (await stat(path).then(() => true, () => false)) });
   }
   const procAggs = await sampleSlotProcesses([...pathBySlot.values()]);
   const large = flagLargest(enriched, 5);
@@ -354,11 +375,11 @@ async function readQaQueue() {
     queueUpdatedAt: Math.round(Math.max(q2Info.mtimeMs, runsInfo.mtimeMs)),
   };
 }
-export async function readFactoryHost(): Promise<HostSnapshot> {
+export async function readFactoryHost(opts: { allowDu?: boolean } = {}): Promise<HostSnapshot> {
   const [disk, cpuMemory, poolResult, docker] = await Promise.all([
     settle(readDisk),
     Promise.all([settle(readCpu), settle(readMemory)]),
-    settle(readPool),
+    settle(() => readPool(opts.allowDu ?? true)),
     settle(readDocker),
   ]);
   const [cpu, memory] = cpuMemory;

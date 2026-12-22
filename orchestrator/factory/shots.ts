@@ -88,15 +88,9 @@ async function poolShot(browser: Awaited<ReturnType<typeof chromium.launch>>, na
 }
 
 async function main() {
+  process.env.FX_DISABLE_DU = "1";
   const started = Date.now();
-  let hostSnapshot = await factoryHost.handlers["fx.read"](null);
-  for (let attempt = 0; attempt < 12; attempt++) {
-    const slots = hostSnapshot.pool.ok ? hostSnapshot.pool.data.slots : [];
-    const sized = slots.filter((s) => s.sizeBytes !== null).length;
-    if (sized >= 20) break;
-    await new Promise((r) => setTimeout(r, 10000));
-    hostSnapshot = await factoryHost.handlers["fx.read"](null);
-  }
+  const hostSnapshot = await factoryHost.handlers["fx.read"](null);
   const elapsed = Date.now() - started;
   console.log(`fx.read ms: ${elapsed}`);
   const run = promisify(execFile);

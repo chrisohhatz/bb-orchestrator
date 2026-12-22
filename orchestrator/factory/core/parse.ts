@@ -320,3 +320,13 @@ export function cpuPercent(beforeTicks: number, afterTicks: number, seconds: num
   const delta = Math.max(0, afterTicks - beforeTicks);
   return Math.round((1000 * delta) / (seconds * ticksPerSecond)) / 10;
 }
+
+export function pickSizeJob(entries: Array<{ path: string; atMs: number | null }>, nowMs: number): string | null {
+  let best: { path: string; atMs: number } | null = null;
+  for (const entry of entries) {
+    const at = entry.atMs ?? -Infinity;
+    if (entry.atMs !== null && nowMs - entry.atMs <= 3600_000) continue;
+    if (!best || at < best.atMs) best = { path: entry.path, atMs: at };
+  }
+  return best?.path ?? null;
+}

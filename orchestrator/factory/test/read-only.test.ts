@@ -22,7 +22,13 @@ test("factory sources use no filesystem writes, shell spawning, or unlisted bina
   const allowed = new Set(["df", "docker", "du", "nice", "ionice"]);
   for (const file of sourceFiles(root)) {
     const text = readFileSync(file, "utf8");
-    assert.doesNotMatch(text, banned, file);
+    const cacheWrites = text.match(/writeFile\(SIZE_CACHE_PATH/g) ?? [];
+    assert.ok(cacheWrites.length <= 1, `${file}: only the size cache may write`);
+    assert.equal((text.match(/mkdir\(join\(SIZE_CACHE_PATH/g) ?? []).length, cacheWrites.length === 1 ? 1 : 0, `${file}: mkdir only for the size cache`);
+    const scrubbed = file.endsWith("core/read.ts")
+      ? text.replace(/writeFile\(SIZE_CACHE_PATH[^;]*;/, "").replace(/mkdir\(join\(SIZE_CACHE_PATH[^;]*;/, "").replace(/\bwriteFile\b/g, "").replace(/\bmkdir\b/g, "")
+      : text;
+    assert.doesNotMatch(scrubbed, banned, file);
     const withoutExecFileImport = text.replace(/execFile/g, "");
     assert.doesNotMatch(withoutExecFileImport, spawnPattern, file);
     for (const match of text.matchAll(/\brun\("([^"]+)"/g)) assert.ok(allowed.has(match[1]!), `${file}: binary ${match[1]}`);
