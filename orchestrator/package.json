@@ -25,7 +25,7 @@
     ]
   },
   "scripts": {
-    "test": "node --test --test-timeout=600000 --disable-warning=ExperimentalWarning test/*.test.ts cloud/test/*.test.ts gameboy/test/*.test.ts multiplayer/test/*.test.ts",
+    "test": "node --test --test-timeout=600000 --disable-warning=ExperimentalWarning test/*.test.ts cloud/test/*.test.ts gameboy/test/*.test.ts multiplayer/test/*.test.ts factory/test/*.test.ts",
     "bench:inbox": "node --disable-warning=ExperimentalWarning core/inbox-replay.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "build": "bb plugin build",

@@ -13,23 +13,26 @@ const VIEWS = [
   { id: "coderabbit", label: "CodeRabbit" },
   { id: "cloud", label: "Cloud" },
   { id: "gameboy", label: "Game Boy" },
+  { id: "factory", label: "Factory" },
   { id: "board", label: "Activity" },
 ];
-const FRESH = { boards: 0, queueSetUp: queueSetUp(initialState(), true), gameboy: false, cloud: false };
+const FRESH = { boards: 0, queueSetUp: queueSetUp(initialState(), true), gameboy: false, cloud: false, factory: false };
 const ids = (on: string[], onPanes: string[] = ["feed"], hidden: string[] = []) => shownTabs(VIEWS, new Set(hidden), new Set(onPanes), new Set(on)).map((v) => v.id);
 
-test("a default install shows none of the four", () => {
+test("a default install shows none of the five", () => {
   assert.deepEqual(shownUntilUsed(FRESH), [], "a fresh queue in dry-run, no board, both settings off");
   assert.deepEqual(ids(shownUntilUsed(FRESH)), ["feed", "projects", "board"]);
   assert.match(server, /showGameBoy: \{ type: "boolean", label: "Tools: Game Boy", default: false \}/);
   assert.match(server, /showCloud: \{ type: "boolean", label: "Tools: Cloud", default: false \}/);
-  assert.match(server, /shown: shownUntilUsed\(\{ boards: multiplayer\.store\.boards\(\)\.length, queueSetUp: queueSetUp\(reviewQueue\.store\.get\(\), cfg\.reviewQueueDryRun !== false\), gameboy: cfg\.showGameBoy === true, cloud: cfg\.showCloud === true \}\)/);
+  assert.match(server, /showFactory: \{ type: "boolean", label: "Tools: Factory", default: false \}/);
+  assert.match(server, /shown: shownUntilUsed\(\{ boards: multiplayer\.store\.boards\(\)\.length, queueSetUp: queueSetUp\(reviewQueue\.store\.get\(\), cfg\.reviewQueueDryRun !== false\), gameboy: cfg\.showGameBoy === true, cloud: cfg\.showCloud === true, factory: cfg\.showFactory === true \}\)/);
 });
 
 test("each shows once used, in its place", () => {
   assert.deepEqual(shownUntilUsed({ ...FRESH, boards: 1 }), ["multiplayer"]);
   assert.deepEqual(shownUntilUsed({ ...FRESH, gameboy: true }), ["gameboy"]);
   assert.deepEqual(shownUntilUsed({ ...FRESH, cloud: true }), ["cloud"]);
+  assert.deepEqual(shownUntilUsed({ ...FRESH, factory: true }), ["factory"]);
   assert.deepEqual(ids(["cloud", "multiplayer"]), ["feed", "projects", "multiplayer", "cloud", "board"]);
 });
 
