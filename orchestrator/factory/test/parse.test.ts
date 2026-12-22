@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { cpuDelta, groupContainers, parseCpuTimes, parseDf, parseDocker, parseMeminfo, parsePool, attributeSlot, classifyPoolSlot, pickSizeJob, cpuPercent, etFromRunTime, flagLargest, inSlotDir, parseDuOutput, parseProcStat, poolStateCounts, parseLaneReceipt, panelStale, parseUpMinutes, pickServingReceipt, parseVmstat, stackLabel, swapRatePerSecond } from "../core/parse.ts";
+import { cpuDelta, groupContainers, parseCpuTimes, parseDf, parseDocker, parseMeminfo, parsePool, attributeSlot, classifyPoolSlot, pickSizeJob, cpuPercent, etFromRunTime, duPacingBlocked, flagLargest, inSlotDir, parseDuOutput, parseProcStat, poolStateCounts, parseLaneReceipt, panelStale, parseUpMinutes, pickServingReceipt, parseVmstat, stackLabel, swapRatePerSecond } from "../core/parse.ts";
 
 test("df -P parses a long device name wrapped onto two lines", () => {
   const text = [
@@ -185,4 +185,14 @@ test("slot subdirectory cwd counts as inside the slot for ancestry", () => {
   assert.equal(inSlotDir("/workspace/.worktree-pool/7/hatz-services", "/workspace/.worktree-pool/7/hatz-services"), true);
   assert.equal(inSlotDir("/workspace/.worktree-pool/77/hatz-services", "/workspace/.worktree-pool/7/hatz-services"), false);
   assert.equal(inSlotDir("/elsewhere", "/workspace/.worktree-pool/7/hatz-services"), false);
+});
+
+test("du pacing blocks within 75s of the last run and while load5 is at least 24", () => {
+  const now = Date.parse("2026-12-22T17:00:00Z");
+  assert.equal(duPacingBlocked(null, 10, now), false);
+  assert.equal(duPacingBlocked(now - 30_000, 10, now), true);
+  assert.equal(duPacingBlocked(now - 76_000, 10, now), false);
+  assert.equal(duPacingBlocked(null, 24, now), true);
+  assert.equal(duPacingBlocked(now - 10 * 60_000, 27, now), true);
+  assert.equal(duPacingBlocked(now - 10 * 60_000, 23.9, now), false);
 });

@@ -4,7 +4,7 @@ import { get as httpsGet } from "node:https";
 import { cpus } from "node:os";
 import { promisify } from "node:util";
 import { join } from "node:path";
-import { classifyPoolSlot, cpuDelta, cpuPercent, flagLargest, inSlotDir, parseCpuTimes, parseDf, parseDocker, parseDuOutput, parseFrozenLines, parseLaneReceipt, parseLaunched, parseLoadavg, parseMeminfo, parsePool, parseProcStat, parseQaRuns, parseVmstat, pickServingReceipt, pickSizeJob, parseWrapperLine, rowsStateFromSignal, swapRatePerSecond } from "./parse.ts";
+import { classifyPoolSlot, cpuDelta, cpuPercent, duPacingBlocked, flagLargest, inSlotDir, parseCpuTimes, parseDf, parseDocker, parseDuOutput, parseFrozenLines, parseLaneReceipt, parseLaunched, parseLoadavg, parseMeminfo, parsePool, parseProcStat, parseQaRuns, parseVmstat, pickServingReceipt, pickSizeJob, parseWrapperLine, rowsStateFromSignal, swapRatePerSecond } from "./parse.ts";
 import type { HostSnapshot } from "../host-contract.ts";
 
 const run = promisify(execFile);
@@ -73,6 +73,14 @@ const SIZE_CACHE_PATH = join(process.env.HOME ?? "/home/ssm-user", ".local", "st
 const sizeMem = new Map<string, { bytes: number; atMs: number }>();
 let sizeLoaded = false;
 let sizeJob: Promise<void> | null = null;
+let lastDuAtMs: number | null = null;
+async function waitForDuSlot(): Promise<void> {
+  for (;;) {
+    const load5 = parseLoadavg(await readFile("/proc/loadavg", "utf8").catch(() => "")).load5;
+    if (!duPacingBlocked(lastDuAtMs, load5, Date.now())) return;
+    await sleep(5000);
+  }
+}
 const sizeAttemptAt = new Map<string, number>();
 async function loadSizes(): Promise<void> {
   if (sizeLoaded) return;
@@ -99,16 +107,17 @@ function kickPoolSizes(paths: string[], allowDu: boolean): void {
       const entries = valid.map((path) => ({ path, atMs: sizeAttemptAt.get(path) ?? sizeMem.get(path)?.atMs ?? null }));
       const next = pickSizeJob(entries, Date.now());
       if (!next) break;
+      await waitForDuSlot();
       sizeAttemptAt.set(next, Date.now());
       try {
         const { stdout } = await run("nice", ["-n", "19", "ionice", "-c", "3", "du", "-s", "--block-size=1", "--", next], { timeout: 60_000, maxBuffer: 1024 * 1024 });
         const size = parseDuOutput(String(stdout)).get(next);
         if (size !== undefined) sizeMem.set(next, { bytes: size, atMs: Date.now() });
       } catch { sizeAttemptAt.set(next, Date.now()); }
+      lastDuAtMs = Date.now();
       await persistSizes();
     }
-    sizeJob = null;
-  })();
+  })().finally(() => { sizeJob = null; });
 }
 
 type ProcInfo = { pid: number; ppid: number; ticks: number; cwd: string; comm: string };

@@ -334,3 +334,9 @@ export function pickSizeJob(entries: Array<{ path: string; atMs: number | null }
 export function inSlotDir(cwd: string, path: string): boolean {
   return cwd === path || cwd.startsWith(path + "/");
 }
+
+export function duPacingBlocked(lastDoneAtMs: number | null, load5: number, nowMs: number): boolean {
+  if (load5 >= 24) return true;
+  if (lastDoneAtMs === null) return false;
+  return nowMs - lastDoneAtMs < 75_000;
+}
