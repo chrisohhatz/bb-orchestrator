@@ -250,8 +250,8 @@ const STATE_STYLE: Record<string, string> = {
   stale: "bg-(--warning) text-background",
   quarantined: "bg-destructive text-background",
 };
-type PoolSlots = Extract<FactorySnapshot["pool"], { ok: true }>["data"]["slots"];
-function PoolGrid({ slots, takenAt, selected, onSelect }: { slots: PoolSlots; takenAt: number; selected: number | null; onSelect: (slot: number | null) => void }) {
+export type PoolSlots = Extract<FactorySnapshot["pool"], { ok: true }>["data"]["slots"];
+export function PoolGrid({ slots, takenAt, selected, onSelect }: { slots: PoolSlots; takenAt: number; selected: number | null; onSelect: (slot: number | null) => void }) {
   const chosen = slots.find((s) => s.slot === selected) ?? null;
   const detail = (s: PoolSlots[number]) => [
     `slot ${s.slot} · ${s.state}`,

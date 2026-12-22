@@ -165,6 +165,28 @@ async function main() {
     await shot(browser, "factory-pool-hover.png", render(data, false, workingSlot), css, bb, false);
     await poolShot(browser, "factory-pool-light.png", render(data, false), css, bb, false);
     await poolShot(browser, "factory-pool-dark.png", render(data, false), css, bb, true);
+    const { DesktopProjects } = await importTsx<typeof import("../app/desktop-projects.tsx")>("app/desktop-projects.tsx");
+    const { desktopCss } = await importTsx<typeof import("../app/desktop-projects.tsx")>("app/desktop-projects.tsx");
+    const fixtureProject = {
+      slug: "fjord-mobile", priority: "normal", heldAt: null, archivedAt: null, mode: "active",
+      lead: { address: "lead:fjord-mobile", threadId: "thr_lead_fm", status: "idle", mon: null },
+      threads: 5, openPlans: 0,
+      status: { by: "lead:fjord-mobile", goal: "Ship the mobile refresh", steps: [{ title: "Plan", state: "done" }, { title: "Build", state: "current" }, { title: "Ship", state: "next" }], waitingOn: { kind: "none", ref: null, label: null }, waits: [], blockers: [], updatedAt: data.takenAt - 3 * 3600_000 },
+      monType: null,
+      summary: { motion: "moving", threads: { working: 2, total: 5 }, leadWorking: false, needsYou: { count: 0, id: null, title: null, question: null, since: null }, waits: [], blockers: [], statusOutOfDate: false, done: null, last: { text: "Two threads building tests", at: data.takenAt - 60_000 }, leadIdleSince: data.takenAt - 600_000 },
+      prs: [],
+    };
+    const projectsMarkup = (dark: boolean) => renderToStaticMarkup(h("div", null,
+      h(Look),
+      h("style", null, desktopCss),
+      h(DesktopProjects, {
+        projects: [fixtureProject], queue: [], reviews: [], now: data.takenAt, cos: "CoS",
+        after() {}, openProject() {}, picked: null, onPick() {},
+        poolInitial: data.pool.ok ? { slots: data.pool.data.slots, takenAt: data.takenAt } : undefined,
+      } as never),
+    ));
+    await shot(browser, "projects-pool-light.png", projectsMarkup(false), css, bb, false);
+    await shot(browser, "projects-pool-dark.png", projectsMarkup(true), css, bb, true);
   } finally {
     await browser.close();
     cleanTsx();
