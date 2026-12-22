@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { cpuDelta, groupContainers, parseCpuTimes, parseDf, parseDocker, parseMeminfo, parsePool, classifyPoolSlot, etFromRunTime, flagLargest, parseDuOutput, parseLaneReceipt, panelStale, parseUpMinutes, pickServingReceipt, parseVmstat, stackLabel, swapRatePerSecond } from "../core/parse.ts";
+import { cpuDelta, groupContainers, parseCpuTimes, parseDf, parseDocker, parseMeminfo, parsePool, classifyPoolSlot, etFromRunTime, flagLargest, parseDuOutput, poolStateCounts, parseLaneReceipt, panelStale, parseUpMinutes, pickServingReceipt, parseVmstat, stackLabel, swapRatePerSecond } from "../core/parse.ts";
 
 test("df -P parses a long device name wrapped onto two lines", () => {
   const text = [
@@ -142,4 +142,12 @@ test("du output parses sizes and a missing line stays null pending", () => {
     { slot: 7, sizeBytes: 8 * 2 ** 30 },
   ], 3);
   assert.deepEqual([...flagged].sort((a, b) => a - b), [1, 4, 5]);
+});
+
+test("pool state counts split working from stale and add up to the squares", () => {
+  const counts = poolStateCounts([
+    { state: "working" }, { state: "working" }, { state: "idle" },
+    { state: "stale" }, { state: "quarantined" }, { state: "quarantined" },
+  ]);
+  assert.deepEqual(counts, { working: 2, idle: 1, stale: 1, quarantined: 2, total: 6 });
 });

@@ -70,6 +70,22 @@ async function firstShot(browser: Awaited<ReturnType<typeof chromium.launch>>, n
   console.log(name);
 }
 
+async function poolShot(browser: Awaited<ReturnType<typeof chromium.launch>>, name: string, markup: string, css: string, bb: { dir: string; head: string }, dark: boolean) {
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 1200 }, colorScheme: dark ? "dark" : "light" });
+  const page = await ctx.newPage();
+  const html = `<!doctype html><html class="bb-app-shell-root${dark ? " dark" : ""}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">${bb.head}<style>${css}</style></head><body class="bb-app-shell" data-bb-plugin="orchestrator" data-orch=""><main>${markup}</main></body></html>`;
+  await ctx.route(`${ORIGIN}/**`, (r) => {
+    const path = new URL(r.request().url()).pathname;
+    if (path === "/") return r.fulfill({ contentType: "text/html; charset=utf-8", body: html });
+    return path.startsWith("/assets/") && existsSync(join(bb.dir, path)) ? r.fulfill({ path: join(bb.dir, path) }) : r.abort();
+  });
+  await page.goto(`${ORIGIN}/`);
+  await page.evaluate(() => document.fonts.ready);
+  await page.locator('[data-factory-panel="Worktree pool"]').screenshot({ path: join(OUT, name) });
+  await ctx.close();
+  console.log(name);
+}
+
 async function main() {
   const started = Date.now();
   let hostSnapshot = await factoryHost.handlers["fx.read"](null);
@@ -147,6 +163,8 @@ async function main() {
     await firstShot(browser, "factory-first-dark.png", render(data, false), css, bb, true);
     const workingSlot = data.pool.ok ? data.pool.data.slots.find((s) => s.state === "working")?.slot : undefined;
     await shot(browser, "factory-pool-hover.png", render(data, false, workingSlot), css, bb, false);
+    await poolShot(browser, "factory-pool-light.png", render(data, false), css, bb, false);
+    await poolShot(browser, "factory-pool-dark.png", render(data, false), css, bb, true);
   } finally {
     await browser.close();
     cleanTsx();

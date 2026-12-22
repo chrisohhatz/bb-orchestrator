@@ -282,3 +282,9 @@ export function flagLargest(slots: Array<{ slot: number; sizeBytes: number | nul
   const sized = slots.filter((s) => s.sizeBytes !== null).sort((a, b) => (b.sizeBytes ?? 0) - (a.sizeBytes ?? 0));
   return new Set(sized.slice(0, count).map((s) => s.slot));
 }
+
+export function poolStateCounts(slots: Array<{ state: PoolSlotState }>): { working: number; idle: number; stale: number; quarantined: number; total: number } {
+  const counts = { working: 0, idle: 0, stale: 0, quarantined: 0, total: slots.length };
+  for (const slot of slots) counts[slot.state] += 1;
+  return counts;
+}

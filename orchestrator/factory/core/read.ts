@@ -125,7 +125,7 @@ async function readPool() {
       const gitAt = await gitActivityMs(path);
       if (gitAt !== null && (activityAt === null || gitAt > activityAt)) activityAt = gitAt;
     }
-    enriched.push({ ...slot, path, activityAt, sizeBytes: sizeCache.get(path) ?? null });
+    enriched.push({ ...slot, path, activityAt, sizeBytes: sizeCache.get(path) ?? null, checkout: path !== "" && (await stat(path).then(() => true, () => false)) });
   }
   const large = flagLargest(enriched, 5);
   const slots = enriched.map((slot) => {

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { RefreshCw } from "lucide-react";
 import { useRpc } from "@get-bb/plugin-sdk/app";
 import { factoryPageContract, type FactorySnapshot } from "./contract.ts";
-import { etFromRunTime, groupContainers, panelStale } from "./core/parse.ts";
+import { etFromRunTime, groupContainers, panelStale, poolStateCounts } from "./core/parse.ts";
 import { Badge } from "../app/ui/badge.tsx";
 import { Button } from "../app/ui/button.tsx";
 import { Card, CardContent, CardHeader, CardTitle } from "../app/ui/card.tsx";
@@ -258,11 +258,18 @@ function PoolGrid({ slots, takenAt, selected, onSelect }: { slots: PoolSlots; ta
     s.holder ? `holder ${s.holder}` : "no holder",
     s.branch ? `branch ${s.branch}` : "no branch",
     s.activityAt ? `activity ${fmtET(s.activityAt)} (${fmtAge(Math.max(0, Math.round((takenAt - s.activityAt) / 1000)))} ago)` : "no activity recorded",
-    s.sizeBytes !== null ? `size ${fmtKb(Math.round(s.sizeBytes / 1024))}` : "size pending",
+    !s.checkout ? "no checkout" : s.sizeBytes !== null ? `size ${fmtKb(Math.round(s.sizeBytes / 1024))}` : "size pending",
     s.reason ? `quarantined: ${s.reason}` : "",
   ].filter(Boolean).join("\n");
+  const counts = poolStateCounts(slots);
   return (
     <div>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pb-1.5 text-xs" data-pool-legend>
+        {(["working", "idle", "stale", "quarantined"] as const).map((state) => (
+          <span key={state} className="flex items-center gap-1"><span className={`inline-block size-2.5 rounded-sm ring-1 ring-foreground/30 ${STATE_STYLE[state]}`} />{state[0]!.toUpperCase() + state.slice(1)} {counts[state]}</span>
+        ))}
+        <span className="flex items-center gap-1"><span className="inline-block size-2.5 rounded-sm bg-muted ring-2 ring-foreground" />Filling up (5 largest)</span>
+      </div>
       <div className="grid grid-cols-8 gap-1.5" data-pool-grid>
         {slots.map((s) => (
           <button
@@ -274,7 +281,7 @@ function PoolGrid({ slots, takenAt, selected, onSelect }: { slots: PoolSlots; ta
             className={`flex aspect-square flex-col items-center justify-center rounded-sm text-[11px] leading-tight ${STATE_STYLE[s.state] ?? ""} ${s.large ? "ring-2 ring-foreground ring-offset-1" : ""} ${selected === s.slot ? "outline-2 outline-foreground" : ""}`}
           >
             <span className="font-mono font-semibold">{s.slot}</span>
-            <span className="text-[9px]">{s.sizeBytes !== null ? fmtKb(Math.round(s.sizeBytes / 1024)) : "…"}</span>
+            <span className="text-[9px]">{!s.checkout ? "no checkout" : s.sizeBytes !== null ? fmtKb(Math.round(s.sizeBytes / 1024)) : "…"}</span>
           </button>
         ))}
       </div>
