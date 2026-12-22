@@ -74,7 +74,8 @@ function problemsOf(data: FactorySnapshot): Array<{ label: string; owner: string
   return out;
 }
 
-export function FactorySnapshotView({ data, loading, onRefresh }: { data: FactorySnapshot; loading: boolean; onRefresh: () => void }) {
+export function FactorySnapshotView({ data, loading, onRefresh, selectedSlot: initialSlot }: { data: FactorySnapshot; loading: boolean; onRefresh: () => void; selectedSlot?: number | null }) {
+  const [selectedSlot, setSelectedSlot] = useState<number | null>(initialSlot ?? null);
   const problems = problemsOf(data);
   const poolNow = data.pool.ok ? data.takenAt : Date.now();
   return (
@@ -164,29 +165,7 @@ export function FactorySnapshotView({ data, loading, onRefresh }: { data: Factor
                   <Badge variant="outline">{data.pool.data.leased} leased</Badge>
                   <Badge variant={data.pool.data.quarantined ? "destructive" : "secondary"}>{data.pool.data.quarantined} quarantined</Badge>
                 </div>
-                <div className="max-h-64 overflow-y-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead><tr className="text-muted-foreground"><th className="py-1 pr-2">Slot</th><th className="py-1 pr-2">Holder</th><th className="py-1 pr-2">Branch</th><th className="py-1">Lease age</th></tr></thead>
-                    <tbody>
-                      {data.pool.data.slots.filter((s) => s.status === "leased").map((s) => (
-                        <tr key={s.slot} className="border-t border-border">
-                          <td className="py-1 pr-2 font-mono">{s.slot}</td>
-                          <td className="py-1 pr-2">{s.holder ?? "—"}</td>
-                          <td className="py-1 pr-2 font-mono">{s.branch ?? "—"}</td>
-                          <td className="py-1">{s.leasedAt ? fmtAge(Math.max(0, Math.round(poolNow / 1000) - s.leasedAt)) : "—"}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                  {data.pool.data.quarantined ? (
-                    <details className="pt-1">
-                      <summary className="cursor-pointer text-xs text-muted-foreground">{data.pool.data.quarantined} quarantined</summary>
-                      {data.pool.data.slots.filter((s) => s.quarantined).map((s) => (
-                        <p key={s.slot} className="border-t border-border py-1 text-xs"><span className="font-mono">{s.slot}</span> {s.holder ?? "—"} <span title={s.reason ?? undefined} className="text-muted-foreground">{(s.reason ?? "").slice(0, 80)}</span></p>
-                      ))}
-                    </details>
-                  ) : null}
-                </div>
+                <PoolGrid slots={data.pool.data.slots} takenAt={data.takenAt} selected={selectedSlot} onSelect={setSelectedSlot} />
               </div>
             ) : <Unavailable reason={data.pool.reason} />}
           </PanelCard>
@@ -264,6 +243,48 @@ export function FactorySnapshotView({ data, loading, onRefresh }: { data: Factor
     </div>
   );
 }
+
+const STATE_STYLE: Record<string, string> = {
+  working: "bg-(--success) text-background",
+  idle: "bg-muted text-muted-foreground",
+  stale: "bg-(--warning) text-background",
+  quarantined: "bg-destructive text-background",
+};
+type PoolSlots = Extract<FactorySnapshot["pool"], { ok: true }>["data"]["slots"];
+function PoolGrid({ slots, takenAt, selected, onSelect }: { slots: PoolSlots; takenAt: number; selected: number | null; onSelect: (slot: number | null) => void }) {
+  const chosen = slots.find((s) => s.slot === selected) ?? null;
+  const detail = (s: PoolSlots[number]) => [
+    `slot ${s.slot} · ${s.state}`,
+    s.holder ? `holder ${s.holder}` : "no holder",
+    s.branch ? `branch ${s.branch}` : "no branch",
+    s.activityAt ? `activity ${fmtET(s.activityAt)} (${fmtAge(Math.max(0, Math.round((takenAt - s.activityAt) / 1000)))} ago)` : "no activity recorded",
+    s.sizeBytes !== null ? `size ${fmtKb(Math.round(s.sizeBytes / 1024))}` : "size pending",
+    s.reason ? `quarantined: ${s.reason}` : "",
+  ].filter(Boolean).join("\n");
+  return (
+    <div>
+      <div className="grid grid-cols-8 gap-1.5" data-pool-grid>
+        {slots.map((s) => (
+          <button
+            key={s.slot}
+            type="button"
+            title={detail(s)}
+            aria-label={detail(s)}
+            onClick={() => onSelect(selected === s.slot ? null : s.slot)}
+            className={`flex aspect-square flex-col items-center justify-center rounded-sm text-[11px] leading-tight ${STATE_STYLE[s.state] ?? ""} ${s.large ? "ring-2 ring-foreground ring-offset-1" : ""} ${selected === s.slot ? "outline-2 outline-foreground" : ""}`}
+          >
+            <span className="font-mono font-semibold">{s.slot}</span>
+            <span className="text-[9px]">{s.sizeBytes !== null ? fmtKb(Math.round(s.sizeBytes / 1024)) : "…"}</span>
+          </button>
+        ))}
+      </div>
+      <p className="pt-1.5 text-xs text-muted-foreground">
+        {chosen ? detail(chosen).replace(/\n/g, " · ") : "Hover or click a square for holder, branch, activity, size and quarantine reason. Ringed squares are the five largest."}
+      </p>
+    </div>
+  );
+}
+
 function cnSpin(loading: boolean) {
   return loading ? "size-3.5 animate-spin" : "size-3.5";
 }

@@ -72,7 +72,14 @@ async function firstShot(browser: Awaited<ReturnType<typeof chromium.launch>>, n
 
 async function main() {
   const started = Date.now();
-  const hostSnapshot = await factoryHost.handlers["fx.read"](null);
+  let hostSnapshot = await factoryHost.handlers["fx.read"](null);
+  for (let attempt = 0; attempt < 12; attempt++) {
+    const slots = hostSnapshot.pool.ok ? hostSnapshot.pool.data.slots : [];
+    const sized = slots.filter((s) => s.sizeBytes !== null).length;
+    if (sized >= 20) break;
+    await new Promise((r) => setTimeout(r, 10000));
+    hostSnapshot = await factoryHost.handlers["fx.read"](null);
+  }
   const elapsed = Date.now() - started;
   console.log(`fx.read ms: ${elapsed}`);
   const run = promisify(execFile);
@@ -129,7 +136,7 @@ async function main() {
   const css = readFileSync(join(ROOT, "dist", "app.css"), "utf8");
   const bb = bbPage();
   mkdirSync(OUT, { recursive: true });
-  const render = (snapshot: FactorySnapshot, loading: boolean) => renderToStaticMarkup(h("div", null, h(Look), h(FactorySnapshotView, { data: snapshot, loading, onRefresh: () => {} })));
+  const render = (snapshot: FactorySnapshot, loading: boolean, selectedSlot?: number) => renderToStaticMarkup(h("div", null, h(Look), h(FactorySnapshotView, { data: snapshot, loading, onRefresh: () => {}, selectedSlot: selectedSlot ?? null })));
   const browser = await chromium.launch({ args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu"] });
   try {
     await shot(browser, "factory-light.png", render(data, false), css, bb, false);
@@ -138,6 +145,8 @@ async function main() {
     await shot(browser, "factory-refreshing.png", render(data, true), css, bb, false);
     await firstShot(browser, "factory-first-light.png", render(data, false), css, bb, false);
     await firstShot(browser, "factory-first-dark.png", render(data, false), css, bb, true);
+    const workingSlot = data.pool.ok ? data.pool.data.slots.find((s) => s.state === "working")?.slot : undefined;
+    await shot(browser, "factory-pool-hover.png", render(data, false, workingSlot), css, bb, false);
   } finally {
     await browser.close();
     cleanTsx();

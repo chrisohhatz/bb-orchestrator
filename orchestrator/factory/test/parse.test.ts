@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { cpuDelta, groupContainers, parseCpuTimes, parseDf, parseDocker, parseMeminfo, parsePool, etFromRunTime, parseLaneReceipt, panelStale, parseUpMinutes, pickServingReceipt, parseVmstat, stackLabel, swapRatePerSecond } from "../core/parse.ts";
+import { cpuDelta, groupContainers, parseCpuTimes, parseDf, parseDocker, parseMeminfo, parsePool, classifyPoolSlot, etFromRunTime, flagLargest, parseDuOutput, parseLaneReceipt, panelStale, parseUpMinutes, pickServingReceipt, parseVmstat, stackLabel, swapRatePerSecond } from "../core/parse.ts";
 
 test("df -P parses a long device name wrapped onto two lines", () => {
   const text = [
@@ -113,4 +113,33 @@ test("run times render in ET, not raw UTC", () => {
   assert.equal(etFromRunTime("04:22Z", taken), "12/21, 11:22 PM ET");
   assert.equal(etFromRunTime("not-a-time", taken), "not-a-time");
   assert.equal(etFromRunTime("23:30Z", taken), "12/21, 6:30 PM ET");
+});
+
+test("pool slot classifier covers working idle stale quarantined and missing path", () => {
+  const now = Date.parse("2026-12-22T15:00:00Z");
+  const recent = now - 30 * 60_000;
+  const old = now - 5 * 3600_000;
+  assert.equal(classifyPoolSlot({ leased: true, quarantined: false, destroying: false, activityAtMs: recent }, now), "working");
+  assert.equal(classifyPoolSlot({ leased: false, quarantined: false, destroying: false, activityAtMs: recent }, now), "idle");
+  assert.equal(classifyPoolSlot({ leased: true, quarantined: false, destroying: false, activityAtMs: old }, now), "stale");
+  assert.equal(classifyPoolSlot({ leased: true, quarantined: true, destroying: false, activityAtMs: recent }, now), "quarantined");
+  assert.equal(classifyPoolSlot({ leased: false, quarantined: false, destroying: true, activityAtMs: recent }, now), "quarantined");
+  assert.equal(classifyPoolSlot({ leased: true, quarantined: false, destroying: false, activityAtMs: null }, now), "stale");
+  assert.equal(classifyPoolSlot({ leased: false, quarantined: false, destroying: false, activityAtMs: null }, now), "idle");
+});
+
+test("du output parses sizes and a missing line stays null pending", () => {
+  const sizes = parseDuOutput("1073741824\t/workspace/.worktree-pool/1/hatz-services\n2147483648\t/workspace/.worktree-pool/2/hatz-services\n");
+  assert.equal(sizes.get("/workspace/.worktree-pool/1/hatz-services"), 1073741824);
+  assert.equal(sizes.get("/workspace/.worktree-pool/9/hatz-services") ?? null, null);
+  const flagged = flagLargest([
+    { slot: 1, sizeBytes: 10 * 2 ** 30 },
+    { slot: 2, sizeBytes: 2 * 2 ** 30 },
+    { slot: 3, sizeBytes: null },
+    { slot: 4, sizeBytes: 12 * 2 ** 30 },
+    { slot: 5, sizeBytes: 11 * 2 ** 30 },
+    { slot: 6, sizeBytes: 9 * 2 ** 30 },
+    { slot: 7, sizeBytes: 8 * 2 ** 30 },
+  ], 3);
+  assert.deepEqual([...flagged].sort((a, b) => a - b), [1, 4, 5]);
 });

@@ -259,3 +259,26 @@ export function etFromRunTime(hhmm: string, takenAtMs: number): string {
   if (date.getTime() > takenAtMs + 60 * 60_000) date.setUTCDate(date.getUTCDate() - 1);
   return new Date(date).toLocaleString("en-US", { timeZone: "America/New_York", month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" }) + " ET";
 }
+
+export type PoolSlotState = "working" | "idle" | "stale" | "quarantined";
+
+export function classifyPoolSlot(input: { leased: boolean; quarantined: boolean; destroying: boolean; activityAtMs: number | null }, nowMs: number): PoolSlotState {
+  if (input.quarantined || input.destroying) return "quarantined";
+  if (!input.leased) return "idle";
+  if (input.activityAtMs === null) return "stale";
+  return nowMs - input.activityAtMs < 2 * 3600_000 ? "working" : "stale";
+}
+
+export function parseDuOutput(text: string): Map<string, number> {
+  const sizes = new Map<string, number>();
+  for (const line of text.split(/\r?\n/)) {
+    const match = line.match(/^(\d+)\t(.+)$/);
+    if (match) sizes.set(match[2]!, Number(match[1]));
+  }
+  return sizes;
+}
+
+export function flagLargest(slots: Array<{ slot: number; sizeBytes: number | null }>, count: number): Set<number> {
+  const sized = slots.filter((s) => s.sizeBytes !== null).sort((a, b) => (b.sizeBytes ?? 0) - (a.sizeBytes ?? 0));
+  return new Set(sized.slice(0, count).map((s) => s.slot));
+}

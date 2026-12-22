@@ -4,7 +4,7 @@ import { get as httpsGet } from "node:https";
 import { cpus } from "node:os";
 import { promisify } from "node:util";
 import { join } from "node:path";
-import { cpuDelta, parseCpuTimes, parseDf, parseDocker, parseFrozenLines, parseLaneReceipt, parseLaunched, parseLoadavg, parseMeminfo, parsePool, parseQaRuns, parseVmstat, pickServingReceipt, parseWrapperLine, rowsStateFromSignal, swapRatePerSecond } from "./parse.ts";
+import { classifyPoolSlot, cpuDelta, flagLargest, parseCpuTimes, parseDf, parseDocker, parseDuOutput, parseFrozenLines, parseLaneReceipt, parseLaunched, parseLoadavg, parseMeminfo, parsePool, parseQaRuns, parseVmstat, pickServingReceipt, parseWrapperLine, rowsStateFromSignal, swapRatePerSecond } from "./parse.ts";
 import type { HostSnapshot } from "../host-contract.ts";
 
 const run = promisify(execFile);
@@ -68,15 +68,81 @@ async function readMemory() {
     swapPagesPerSec: swapRatePerSecond(parseVmstat(vmBefore), parseVmstat(vmAfter), 1),
   };
 }
+
+const sizeCache = new Map<string, number>();
+const sizeAttemptAt = new Map<string, number>();
+let sizeJob: Promise<void> | null = null;
+function kickPoolSizes(paths: string[]): void {
+  if (sizeJob) return;
+  const queue = paths.filter((path) => path.startsWith("/workspace/.worktree-pool/") && !sizeCache.has(path) && Date.now() - (sizeAttemptAt.get(path) ?? 0) > 15 * 60_000);
+  if (!queue.length) return;
+  sizeJob = (async () => {
+    const workers = Array.from({ length: 3 }, async () => {
+      for (let path = queue.shift(); path !== undefined; path = queue.shift()) {
+        sizeAttemptAt.set(path, Date.now());
+        try {
+          const { stdout } = await run("nice", ["-n", "19", "ionice", "-c", "3", "du", "-s", "--block-size=1", "--", path], { timeout: 60_000, maxBuffer: 1024 * 1024 });
+          const parsed = parseDuOutput(String(stdout));
+          const size = parsed.get(path);
+          if (size !== undefined) sizeCache.set(path, size);
+        } catch { sizeCache.delete(path); }
+      }
+    });
+    await Promise.all(workers);
+  })().finally(() => { sizeJob = null; });
+}
+async function gitActivityMs(path: string): Promise<number | null> {
+  const gitPath = join(path, ".git");
+  const info = await stat(gitPath).catch(() => null);
+  if (!info) return null;
+  let gitDir = gitPath;
+  if (!info.isDirectory()) {
+    const text = await readFile(gitPath, "utf8").catch(() => "");
+    const match = text.match(/^gitdir:\s+(.+)$/m);
+    if (!match) return null;
+    gitDir = match[1]!.startsWith("/") ? match[1]! : join(path, match[1]!);
+  }
+  let newest: number | null = null;
+  for (const name of ["index", "HEAD"]) {
+    const entry = await stat(join(gitDir, name)).catch(() => null);
+    if (entry && (newest === null || entry.mtimeMs > newest)) newest = entry.mtimeMs;
+  }
+  return newest === null ? null : Math.round(newest);
+}
 async function readPool() {
   const [text, info] = await Promise.all([readPoolText(), stat(POOL_PATH)]);
-  const slots = parsePool(text);
+  const raw = JSON.parse(text) as { worktrees?: Array<Record<string, unknown>> };
+  const pathBySlot = new Map<number, string>();
+  for (const entry of raw.worktrees ?? []) pathBySlot.set(Number(entry.slot), typeof entry.path === "string" ? entry.path : "");
+  const parsed = parsePool(text);
+  kickPoolSizes([...pathBySlot.values()]);
+  const now = Date.now();
+  const enriched = [];
+  for (const slot of parsed) {
+    const path = pathBySlot.get(slot.slot) ?? "";
+    let activityAt: number | null = slot.leasedAt !== null ? Math.round(slot.leasedAt * 1000) : null;
+    if (path) {
+      const gitAt = await gitActivityMs(path);
+      if (gitAt !== null && (activityAt === null || gitAt > activityAt)) activityAt = gitAt;
+    }
+    enriched.push({ ...slot, path, activityAt, sizeBytes: sizeCache.get(path) ?? null });
+  }
+  const large = flagLargest(enriched, 5);
+  const slots = enriched.map((slot) => {
+    const destroying = (raw.worktrees ?? []).find((e) => Number(e.slot) === slot.slot)?.destroying === true;
+    return {
+      ...slot,
+      destroying,
+      state: classifyPoolSlot({ leased: slot.status === "leased" || slot.status === "destroying", quarantined: slot.quarantined, destroying, activityAtMs: slot.activityAt }, now),
+      large: large.has(slot.slot),
+    };
+  }).map(({ destroying: _d, ...slot }) => slot);
   return {
     updatedAt: Math.round(info.mtimeMs),
     total: slots.length,
-    available: slots.filter((s) => s.status === "available").length,
-    leased: slots.filter((s) => s.status === "leased").length,
-    quarantined: slots.filter((s) => s.status === "quarantined").length,
+    available: slots.filter((s) => s.state === "idle").length,
+    leased: slots.filter((s) => s.state === "working" || s.state === "stale").length,
+    quarantined: slots.filter((s) => s.state === "quarantined").length,
     slots,
   };
 }

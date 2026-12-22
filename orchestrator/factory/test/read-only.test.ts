@@ -19,7 +19,7 @@ function sourceFiles(dir: string): string[] {
 test("factory sources use no filesystem writes, shell spawning, or unlisted binaries", () => {
   const banned = /\b(writeFile|writeFileSync|appendFile|appendFileSync|createWriteStream|mkdir|mkdirSync|rm|rmSync|unlink|unlinkSync|rename|renameSync|copyFile|copyFileSync)\b/;
   const spawnPattern = /\b(spawn|spawnSync|exec|execSync|execFileSync|fork)\s*\(/;
-  const allowed = new Set(["df", "docker"]);
+  const allowed = new Set(["df", "docker", "du", "nice", "ionice"]);
   for (const file of sourceFiles(root)) {
     const text = readFileSync(file, "utf8");
     assert.doesNotMatch(text, banned, file);
