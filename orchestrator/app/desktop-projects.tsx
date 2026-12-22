@@ -643,6 +643,7 @@ export function ProjectAvatar({
 }
 
 function ProjectCard({
+  poolSlots,
   project,
   items,
   lead,
@@ -682,6 +683,7 @@ function ProjectCard({
   after,
 }: {
   project: Project;
+  poolSlots?: PoolSlots;
   items: OwnerItem[];
   lead: Roster[number] | undefined;
   lanes?: readonly Lane[];
@@ -953,6 +955,7 @@ function ProjectCard({
             <div className="p-expand-stack">
               <ProjectPins slug={project.slug} now={now} busy={busy} pinning={pinning} setPinning={setPinning} />
               <ProjectExpandBody
+                poolSlots={poolSlots}
                 project={project}
                 items={items}
                 lanes={lanes}
@@ -1081,21 +1084,31 @@ function filterVisibleProps(live: DesktopProjectsProps): DesktopProjectsProps {
 }
 
 
-function PoolSection({ initial }: { initial?: { slots: PoolSlots; takenAt: number } }) {
+function PoolSection({ slots, takenAt, selected, onSelect }: { slots: PoolSlots; takenAt: number; selected: number | null; onSelect: (slot: number | null) => void }) {
+  return (
+    <details open className="mb-3 rounded-lg border border-border px-3 py-2" data-projects-pool>
+      <summary className="cursor-pointer text-sm font-medium">Worktree pool</summary>
+      <div className="pt-2">
+        <PoolGrid slots={slots} takenAt={takenAt} selected={selected} onSelect={onSelect} />
+      </div>
+    </details>
+  );
+}
+
+function usePoolData(initial?: { slots: PoolSlots; takenAt: number }) {
   const rpc = useRpc<typeof factoryPageContract>();
   const [slots, setSlots] = useState<PoolSlots | null>(initial?.slots ?? null);
   const [takenAt, setTakenAt] = useState(initial?.takenAt ?? 0);
   const [refreshMinutes, setRefreshMinutes] = useState(5);
-  const [selected, setSelected] = useState<number | null>(null);
   const load = useCallback(() => {
+    if (initial) return;
     if (typeof rpc.call !== "function") return;
     rpc.call("fx.snapshot", { hostId: null }).then((snapshot) => {
       if (snapshot.pool.ok) { setSlots(snapshot.pool.data.slots); setTakenAt(snapshot.takenAt); }
       setRefreshMinutes(snapshot.refreshMinutes);
     }, () => {});
-  }, [rpc]);
+  }, [rpc, initial]);
   useEffect(() => {
-    if (initial) return;
     load();
     const tick = () => { if (!document.hidden) load(); };
     const timer = setInterval(tick, refreshMinutes * 60_000);
@@ -1106,15 +1119,7 @@ function PoolSection({ initial }: { initial?: { slots: PoolSlots; takenAt: numbe
       document.removeEventListener("visibilitychange", onVisible);
     };
   }, [load, refreshMinutes]);
-  if (!slots) return null;
-  return (
-    <details open className="mb-3 rounded-lg border border-border px-3 py-2" data-projects-pool>
-      <summary className="cursor-pointer text-sm font-medium">Worktree pool</summary>
-      <div className="pt-2">
-        <PoolGrid slots={slots} takenAt={takenAt} selected={selected} onSelect={setSelected} />
-      </div>
-    </details>
-  );
+  return slots ? { slots, takenAt } : null;
 }
 
 export function DesktopProjects(live: DesktopProjectsProps) {
@@ -1138,6 +1143,8 @@ export function DesktopProjects(live: DesktopProjectsProps) {
   });
 
   const nav = useBbNavigate();
+  const poolData = usePoolData(live.poolInitial);
+  const [poolSelected, setPoolSelected] = useState<number | null>(null);
   const touch = useCoarsePhone();
   const phone = live.phone ?? touch;
   const inTwoPane = !!live.twoPane;
@@ -1760,7 +1767,7 @@ export function DesktopProjects(live: DesktopProjectsProps) {
   const cards = useMemo(
     () => (
       <>
-        <PoolSection initial={props.poolInitial} />
+        {poolData ? <PoolSection slots={poolData.slots} takenAt={poolData.takenAt} selected={poolSelected} onSelect={setPoolSelected} /> : null}
         <div ref={cardsListRef} className="p-cards-list">
         {active.map((p) => {
           const lead = p.lead ? props.roster?.find((a) => a.threadId === p.lead!.threadId) : undefined;
@@ -1772,6 +1779,7 @@ export function DesktopProjects(live: DesktopProjectsProps) {
           return (
             <ProjectCard
               key={p.slug}
+              poolSlots={poolData?.slots}
               project={p}
               items={pItems}
               lead={lead}
@@ -1827,6 +1835,7 @@ export function DesktopProjects(live: DesktopProjectsProps) {
               return (
                 <ProjectCard
                   key={extra.slug}
+                  poolSlots={poolData?.slots}
                   project={extra}
                   items={projectItemsByProject.get(extra.slug) ?? []}
                   lead={lead}

@@ -1,6 +1,7 @@
 import { type BbPluginApi } from "@get-bb/plugin-sdk";
 import { factoryPageContract } from "./contract.ts";
 import { factoryHostContract } from "./host-contract.ts";
+import { attributeSlot } from "./core/parse.ts";
 import { hostname } from "node:os";
 
 export type FactorySettings = { showFactory: boolean; factoryRefreshMinutes: number | string };
@@ -68,6 +69,11 @@ export function registerFactory(bb: BbPluginApi, settings: () => FactorySettings
       }
       try {
         const data = await host.call("fx.read", null, { hostId: id });
+        if (data.pool.ok) {
+          const byThread = new Map<string, string>();
+          for (const agent of source.agents()) if (agent.project) byThread.set(agent.threadId, agent.project);
+          data.pool.data.slots = data.pool.data.slots.map((slot) => ({ ...slot, project: attributeSlot({ holder: slot.holder, branch: slot.branch, ancestorThreads: slot.ancestorThreads }, byThread) }));
+        }
         return { ...data, refreshMinutes, hostId: id, hostName, threads, alarms };
       } catch (e) {
         const reason = `machine read failed: ${e instanceof Error ? e.message : String(e)}`;

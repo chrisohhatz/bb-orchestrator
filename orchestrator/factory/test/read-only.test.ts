@@ -27,6 +27,7 @@ test("factory sources use no filesystem writes, shell spawning, or unlisted bina
     assert.doesNotMatch(withoutExecFileImport, spawnPattern, file);
     for (const match of text.matchAll(/\brun\("([^"]+)"/g)) assert.ok(allowed.has(match[1]!), `${file}: binary ${match[1]}`);
     for (const match of text.matchAll(/\bdockerText\(|dfText\(/g)) assert.ok(match[0].length > 0);
+    assert.doesNotMatch(text, /\/environ\b/, `${file}: must never open process environ`);
   }
 });
 

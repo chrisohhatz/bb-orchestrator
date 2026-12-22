@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { cpuDelta, groupContainers, parseCpuTimes, parseDf, parseDocker, parseMeminfo, parsePool, classifyPoolSlot, etFromRunTime, flagLargest, parseDuOutput, poolStateCounts, parseLaneReceipt, panelStale, parseUpMinutes, pickServingReceipt, parseVmstat, stackLabel, swapRatePerSecond } from "../core/parse.ts";
+import { cpuDelta, groupContainers, parseCpuTimes, parseDf, parseDocker, parseMeminfo, parsePool, attributeSlot, classifyPoolSlot, cpuPercent, etFromRunTime, flagLargest, parseDuOutput, parseProcStat, poolStateCounts, parseLaneReceipt, panelStale, parseUpMinutes, pickServingReceipt, parseVmstat, stackLabel, swapRatePerSecond } from "../core/parse.ts";
 
 test("df -P parses a long device name wrapped onto two lines", () => {
   const text = [
@@ -150,4 +150,23 @@ test("pool state counts split working from stale and add up to the squares", () 
     { state: "stale" }, { state: "quarantined" }, { state: "quarantined" },
   ]);
   assert.deepEqual(counts, { working: 2, idle: 1, stale: 1, quarantined: 2, total: 6 });
+});
+
+test("slot attribution prefers holder thread ids, then ancestor threads, else unattributed", () => {
+  const byThread = new Map([["thr_a", "proj-a"], ["thr_b", "proj-b"]]);
+  assert.equal(attributeSlot({ holder: "thr_a worker", branch: "x", ancestorThreads: ["thr_b"] }, byThread), "proj-a");
+  assert.equal(attributeSlot({ holder: "codex-thing", branch: "bb/thr_b-work", ancestorThreads: [] }, byThread), "proj-b");
+  assert.equal(attributeSlot({ holder: "codex-thing", branch: "main", ancestorThreads: ["thr_b", "thr_a"] }, byThread), "proj-b");
+  assert.equal(attributeSlot({ holder: "codex-thing", branch: "main", ancestorThreads: ["thr_unknown"] }, byThread), null);
+  assert.equal(attributeSlot({ holder: null, branch: null, ancestorThreads: [] }, byThread), null);
+});
+
+test("proc stat parse and cpu delta math", () => {
+  const stat = parseProcStat("123 (my proc) S 1 123 123 0 -1 4194304 100 0 0 0 250 50 0 0 20 0 1 0 1000 5000000 2000");
+  assert.equal(stat?.ppid, 1);
+  assert.equal(stat?.utimePlusStime, 300);
+  assert.equal(stat?.comm, "my proc");
+  assert.equal(cpuPercent(300, 500, 2, 100), 100);
+  assert.equal(cpuPercent(300, 300, 1, 100), 0);
+  assert.equal(parseProcStat("garbage"), null);
 });

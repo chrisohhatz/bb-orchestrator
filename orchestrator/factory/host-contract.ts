@@ -18,7 +18,7 @@ export const memoryPanel = panel(z.object({
 }));
 export const poolPanel = panel(z.object({
   total: z.number(), available: z.number(), leased: z.number(), quarantined: z.number(), updatedAt: z.number(),
-  slots: z.array(z.object({ slot: z.number(), status: z.string(), state: z.enum(["working", "idle", "stale", "quarantined"]), holder: z.string().nullable(), branch: z.string().nullable(), leasedAt: z.number().nullable(), quarantined: z.boolean(), reason: z.string().nullable(), path: z.string(), activityAt: z.number().nullable(), sizeBytes: z.number().nullable(), large: z.boolean(), checkout: z.boolean() })),
+  slots: z.array(z.object({ slot: z.number(), status: z.string(), state: z.enum(["working", "idle", "stale", "quarantined"]), holder: z.string().nullable(), branch: z.string().nullable(), leasedAt: z.number().nullable(), quarantined: z.boolean(), reason: z.string().nullable(), path: z.string(), activityAt: z.number().nullable(), sizeBytes: z.number().nullable(), large: z.boolean(), checkout: z.boolean(), project: z.string().nullable(), procCpuPct: z.number().nullable(), procRssKb: z.number().nullable(), procCount: z.number(), topProcesses: z.array(z.object({ name: z.string(), cpuPct: z.number() })), ancestorThreads: z.array(z.string()) })),
 }));
 export const dockerPanel = panel(z.object({
   containers: z.array(z.object({ name: z.string(), image: z.string(), state: z.string(), status: z.string() })),

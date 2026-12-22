@@ -288,3 +288,35 @@ export function poolStateCounts(slots: Array<{ state: PoolSlotState }>): { worki
   for (const slot of slots) counts[slot.state] += 1;
   return counts;
 }
+
+export function attributeSlot(input: { holder: string | null; branch: string | null; ancestorThreads: string[] }, threadProject: ReadonlyMap<string, string>): string | null {
+  const fromText = `${input.holder ?? ""} ${input.branch ?? ""}`;
+  for (const match of fromText.matchAll(/thr_[a-z0-9]+/g)) {
+    const project = threadProject.get(match[0]);
+    if (project) return project;
+  }
+  for (const threadId of input.ancestorThreads) {
+    const project = threadProject.get(threadId);
+    if (project) return project;
+  }
+  return null;
+}
+
+export function parseProcStat(text: string): { ppid: number; utimePlusStime: number; comm: string } | null {
+  const open = text.indexOf("(");
+  const close = text.lastIndexOf(")");
+  if (open < 0 || close < 0 || close <= open) return null;
+  const comm = text.slice(open + 1, close);
+  const rest = text.slice(close + 2).split(/\s+/);
+  const ppid = Number(rest[1]);
+  const utime = Number(rest[11]);
+  const stime = Number(rest[12]);
+  if (!Number.isFinite(ppid) || !Number.isFinite(utime) || !Number.isFinite(stime)) return null;
+  return { ppid, utimePlusStime: utime + stime, comm };
+}
+
+export function cpuPercent(beforeTicks: number, afterTicks: number, seconds: number, ticksPerSecond: number): number {
+  if (seconds <= 0 || ticksPerSecond <= 0) return 0;
+  const delta = Math.max(0, afterTicks - beforeTicks);
+  return Math.round((1000 * delta) / (seconds * ticksPerSecond)) / 10;
+}

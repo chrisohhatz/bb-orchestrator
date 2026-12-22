@@ -244,7 +244,7 @@ export function FactorySnapshotView({ data, loading, onRefresh, selectedSlot: in
   );
 }
 
-const STATE_STYLE: Record<string, string> = {
+export const STATE_STYLE: Record<string, string> = {
   working: "bg-(--success) text-background",
   idle: "bg-muted text-muted-foreground",
   stale: "bg-(--warning) text-background",

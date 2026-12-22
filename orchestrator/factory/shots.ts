@@ -9,6 +9,7 @@ import factoryHost from "./host.ts";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { groupThreads, type FactoryAgent } from "./server.ts";
+import { attributeSlot } from "./core/parse.ts";
 import type { FactorySnapshot } from "./contract.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -187,6 +188,29 @@ async function main() {
     ));
     await shot(browser, "projects-pool-light.png", projectsMarkup(false), css, bb, false);
     await shot(browser, "projects-pool-dark.png", projectsMarkup(true), css, bb, true);
+    try {
+      const agents = await query<FactoryAgent>("SELECT address, role, status, project, thread_id AS threadId, parent_thread_id AS parentThreadId FROM agents WHERE retired_at IS NULL ORDER BY created_at");
+      const byThread = new Map<string, string>();
+      for (const agent of agents) if (agent.project) byThread.set(agent.threadId, agent.project);
+      const realSlots = data.pool.ok ? data.pool.data.slots.map((slot) => ({ ...slot, project: attributeSlot({ holder: slot.holder, branch: slot.branch, ancestorThreads: slot.ancestorThreads }, byThread) })) : [];
+      const counts = new Map<string, number>();
+      for (const slot of realSlots) if (slot.project) counts.set(slot.project, (counts.get(slot.project) ?? 0) + 1);
+      const topProject = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+      if (topProject && data.pool.ok) {
+        const expandedMarkup = renderToStaticMarkup(h("div", null,
+          h(Look), h("style", null, desktopCss),
+          h(DesktopProjects, {
+            projects: [{ ...fixtureProject, slug: topProject, lead: { address: `lead:${topProject}`, threadId: "thr_lead_fm", status: "idle", mon: null } }],
+            queue: [], reviews: [], now: data.takenAt, cos: "CoS", after() {}, openProject() {}, picked: null, onPick() {},
+            expandOnOpen: topProject,
+            poolInitial: { slots: realSlots, takenAt: data.takenAt },
+          } as never),
+        ));
+        await shot(browser, "projects-slot-light.png", expandedMarkup, css, bb, false);
+        await shot(browser, "projects-slot-dark.png", expandedMarkup, css, bb, true);
+        console.log(`slot shot project: ${topProject} (${counts.get(topProject)} slots)`);
+      }
+    } catch (e) { console.log(`slot shot skipped: ${e instanceof Error ? e.message : String(e)}`); }
   } finally {
     await browser.close();
     cleanTsx();

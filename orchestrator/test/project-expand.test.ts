@@ -1089,3 +1089,44 @@ test("Workstreams, Open PRs, and Deliverables bodies carry the height cap while 
     else delete (globalThis as { localStorage?: unknown }).localStorage;
   }
 });
+
+test("expanded project shows its pool slots with cpu memory summary and hover detail", () => {
+  const lanes = buildLanes(sampleRoster as never, undefined);
+  const slot = {
+    slot: 7, status: "leased", state: "working", holder: "thr-1", branch: "feat/x", leasedAt: (NOW - 3600_000) / 1000,
+    quarantined: false, reason: null, path: "/workspace/.worktree-pool/7/hatz-services", activityAt: NOW - 600_000,
+    sizeBytes: 2 * 2 ** 30, large: false, checkout: true, project: "preview-env",
+    procCpuPct: 41.5, procRssKb: Math.round(2.3 * 1048576), procCount: 4,
+    topProcesses: [{ name: "node", cpuPct: 30 }, { name: "jest", cpuPct: 11.5 }], ancestorThreads: ["thr-1"],
+  };
+  const html = renderToStaticMarkup(
+    h(MoveProjects, {
+      projects: [sampleProject as never],
+      roster: sampleRoster as never,
+      lanes,
+      queue: [],
+      reviews: [],
+      now: NOW,
+      cos: "Ada",
+      after() {},
+      openProject() {},
+      expandOnOpen: "preview-env",
+      picked: null,
+      onPick() {},
+      poolInitial: { slots: [slot, { ...slot, slot: 8, project: "other-proj" }], takenAt: NOW },
+    } as never),
+  );
+  const visible = html.replace(/<[^>]+>/g, " ");
+  assert.ok(html.includes('data-expand-section="pool"'), "pool section renders");
+  assert.ok(visible.includes("1 slots") && visible.includes("41.5% CPU"), "project summary shows slots cpu memory");
+  assert.ok(html.includes("CPU 41.5%"), "hover detail shows cpu");
+  assert.ok(html.includes("node 30%"), "hover detail shows top process");
+  const noneHtml = renderToStaticMarkup(
+    h(MoveProjects, {
+      projects: [sampleProject as never], roster: sampleRoster as never, lanes, queue: [], reviews: [], now: NOW, cos: "Ada",
+      after() {}, openProject() {}, expandOnOpen: "preview-env", picked: null, onPick() {},
+      poolInitial: { slots: [{ ...slot, project: "other-proj" }], takenAt: NOW },
+    } as never),
+  ).replace(/<[^>]+>/g, " ");
+  assert.ok(noneHtml.includes("no pool slots"), "project with none says so plainly");
+});

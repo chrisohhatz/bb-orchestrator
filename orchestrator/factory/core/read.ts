@@ -1,10 +1,10 @@
 import { execFile } from "node:child_process";
-import { open, readdir, readFile, stat } from "node:fs/promises";
+import { open, readdir, readFile, readlink, stat } from "node:fs/promises";
 import { get as httpsGet } from "node:https";
 import { cpus } from "node:os";
 import { promisify } from "node:util";
 import { join } from "node:path";
-import { classifyPoolSlot, cpuDelta, flagLargest, parseCpuTimes, parseDf, parseDocker, parseDuOutput, parseFrozenLines, parseLaneReceipt, parseLaunched, parseLoadavg, parseMeminfo, parsePool, parseQaRuns, parseVmstat, pickServingReceipt, parseWrapperLine, rowsStateFromSignal, swapRatePerSecond } from "./parse.ts";
+import { classifyPoolSlot, cpuDelta, cpuPercent, flagLargest, parseCpuTimes, parseDf, parseDocker, parseDuOutput, parseFrozenLines, parseLaneReceipt, parseLaunched, parseLoadavg, parseMeminfo, parsePool, parseProcStat, parseQaRuns, parseVmstat, pickServingReceipt, parseWrapperLine, rowsStateFromSignal, swapRatePerSecond } from "./parse.ts";
 import type { HostSnapshot } from "../host-contract.ts";
 
 const run = promisify(execFile);
@@ -91,6 +91,67 @@ function kickPoolSizes(paths: string[]): void {
     await Promise.all(workers);
   })().finally(() => { sizeJob = null; });
 }
+
+type ProcInfo = { pid: number; ppid: number; ticks: number; cwd: string; comm: string };
+type SlotProcAgg = { cpuPct: number; rssKb: number; count: number; top: Array<{ name: string; cpuPct: number }>; ancestorThreads: string[] };
+let procSampleAt = 0;
+let procSampleCache = new Map<string, SlotProcAgg>();
+let procSamplePromise: Promise<void> | null = null;
+async function sampleSlotProcesses(slotPaths: string[]): Promise<Map<string, SlotProcAgg>> {
+  const now = Date.now();
+  if (now - procSampleAt < 45_000) return procSampleCache;
+  if (procSamplePromise) { await procSamplePromise; return procSampleCache; }
+  procSamplePromise = (async () => {
+    const first = new Map<number, ProcInfo>();
+    let pidNames: string[] = [];
+    try { pidNames = await readdir("/proc"); } catch { pidNames = []; }
+    const pids = pidNames.filter((n) => /^\d+$/.test(n)).slice(0, 9000);
+    await Promise.all(pids.map(async (name) => {
+      const pid = Number(name);
+      const [cwd, statText] = await Promise.all([
+        readlink(join("/proc", name, "cwd")).catch(() => ""),
+        readFile(join("/proc", name, "stat"), "utf8").catch(() => ""),
+      ]);
+      const parsed = parseProcStat(statText);
+      if (parsed && cwd) first.set(pid, { pid, ppid: parsed.ppid, ticks: parsed.utimePlusStime, cwd, comm: parsed.comm });
+    }));
+    const inSlot = (cwd: string) => slotPaths.some((path) => cwd === path || cwd.startsWith(path + "/"));
+    const slotPids = [...first.values()].filter((proc) => inSlot(proc.cwd));
+    await sleep(1000);
+    const byPath = new Map<string, SlotProcAgg>();
+    for (const proc of slotPids) {
+      const path = slotPaths.find((candidate) => proc.cwd === candidate || proc.cwd.startsWith(candidate + "/"))!;
+      const after = parseProcStat(await readFile(join("/proc", String(proc.pid), "stat"), "utf8").catch(() => ""));
+      const cpu = after ? cpuPercent(proc.ticks, after.utimePlusStime, 1, 100) : 0;
+      const status = await readFile(join("/proc", String(proc.pid), "status"), "utf8").catch(() => "");
+      const rss = Number(status.match(/VmRSS:\s+(\d+)\s*kB/)?.[1] ?? 0);
+      const agg = byPath.get(path) ?? { cpuPct: 0, rssKb: 0, count: 0, top: [], ancestorThreads: [] };
+      agg.cpuPct = Math.round((agg.cpuPct + cpu) * 10) / 10;
+      agg.rssKb += rss;
+      agg.count += 1;
+      agg.top.push({ name: proc.comm, cpuPct: cpu });
+      byPath.set(path, agg);
+    }
+    for (const [path, agg] of byPath) {
+      agg.top = agg.top.sort((a, b) => b.cpuPct - a.cpuPct).slice(0, 3);
+      const threads = new Set<string>();
+      for (const proc of slotPids.filter((candidate) => candidate.cwd === path || candidate.cwd.startsWith(candidate + "/"))) {
+        let current: ProcInfo | undefined = proc;
+        for (let hop = 0; current && hop < 8; hop++) {
+          const cmdline = await readFile(join("/proc", String(current.pid), "cmdline"), "utf8").catch(() => "");
+          for (const match of `${cmdline} ${current.cwd}`.matchAll(/thr_[a-z0-9]+/g)) threads.add(match[0]);
+          current = first.get(current.ppid);
+        }
+      }
+      agg.ancestorThreads = [...threads];
+    }
+    procSampleCache = byPath;
+    procSampleAt = Date.now();
+    procSamplePromise = null;
+  })();
+  await procSamplePromise;
+  return procSampleCache;
+}
 async function gitActivityMs(path: string): Promise<number | null> {
   const gitPath = join(path, ".git");
   const info = await stat(gitPath).catch(() => null);
@@ -127,14 +188,22 @@ async function readPool() {
     }
     enriched.push({ ...slot, path, activityAt, sizeBytes: sizeCache.get(path) ?? null, checkout: path !== "" && (await stat(path).then(() => true, () => false)) });
   }
+  const procAggs = await sampleSlotProcesses([...pathBySlot.values()]);
   const large = flagLargest(enriched, 5);
   const slots = enriched.map((slot) => {
     const destroying = (raw.worktrees ?? []).find((e) => Number(e.slot) === slot.slot)?.destroying === true;
+    const agg = procAggs.get(slot.path);
     return {
       ...slot,
       destroying,
       state: classifyPoolSlot({ leased: slot.status === "leased" || slot.status === "destroying", quarantined: slot.quarantined, destroying, activityAtMs: slot.activityAt }, now),
       large: large.has(slot.slot),
+      project: null,
+      procCpuPct: agg && agg.count > 0 ? agg.cpuPct : null,
+      procRssKb: agg && agg.count > 0 ? agg.rssKb : null,
+      procCount: agg?.count ?? 0,
+      topProcesses: agg?.top ?? [],
+      ancestorThreads: agg?.ancestorThreads ?? [],
     };
   }).map(({ destroying: _d, ...slot }) => slot);
   return {
