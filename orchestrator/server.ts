@@ -128,6 +128,7 @@ import { AUTOCOMPACT_PCT, newProject } from "./core/new-project.ts";
 import { cosTitleOf, ownerWords, type OwnerWords } from "./core/owner.ts";
 import { type DreamOptions, Dreams, loadDreamConfig, parseTimers, parseUnits, realDreamPorts, toolsDir } from "./core/dreams.ts";
 import { registerCloud } from "./cloud/server.ts";
+import { registerFactory } from "./factory/server.ts";
 import { registerOpenPrs } from "./open-prs/server.ts";
 import { NO_REVIEWERS, readWhatsLeft, withReviewers } from "./core/whats-left.ts";
 import { ensureLooks, keptPrefsSchema, lookReceipts, shownLooks, snapshotLooks, type KeptPrefs } from "./core/whats-left-look.ts";
@@ -247,6 +248,8 @@ export default async function plugin(bb: BbPluginApi) {
     contentWidth: { type: "string", label: "Content width", description: "How wide the page's centred columns may grow (Projects, Scope and Deliverables in a narrow pane, and the chat column). Empty (the default): each keeps its own cap (Projects 1000 px, Scope 800 px, Deliverables 768 px, chat 760 px). full (or 100%): the whole pane. A percentage from 10% to 100%, such as 80%: that share of the pane. A width in px from 320 to 10000, such as 1400 or 1400px: at most that wide. Anything else is ignored. A phone keeps the default.", default: "" },
     showGameBoy: { type: "boolean", label: "Tools: Game Boy", default: false },
     showCloud: { type: "boolean", label: "Tools: Cloud", default: false },
+    showFactory: { type: "boolean", label: "Tools: Factory", default: true },
+    factoryRefreshMinutes: { type: "select", label: "Factory tab: auto-refresh every (minutes)", options: ["5", "15"], experimental_schema: z.enum(["5", "15"]), default: "5" },
     pokemon: { type: "boolean", label: "Pokémon", description: "Give each agent a Pokémon that evolves as it levels: sprites in the app and the sidebar, its name in its brief, evolutions on the board. Each project gets a Pokémon type: its lead and threads share it, and its colour is the project's accent. Sprites load from PokeAPI's public sprite repo at runtime. Pokémon is a trademark of Nintendo, Creatures and GAME FREAK; this plugin is not affiliated with them.", default: false },
     personaPack: { type: "string", label: "Personas pack (with Pokémon on): the absolute path of a JSON pack", description: "Optional, empty by default. A pack gives the CoS, the Steward and each lead a persona (a name, a title and an image) in place of a Pokémon of their own; threads stay Pokémon and draw from their lead's persona's lines first. The plugin ships no pack. It is read when this is saved and when the plugin loads; a pack that fails its checks is ignored, with the problems in the log. Check one with: node personas-check.ts <path>.", default: "" },
     monTheme: { type: "select", label: "Mon theme", options: ["pokemon", "digimon"], experimental_schema: z.enum(["pokemon", "digimon"]), default: "pokemon", description: "Theme used when Pokémon is on. Digimon artwork loads at runtime from Digi-API (digi-api.com). Digimon names and characters are trademarks of Bandai and Toei Animation; this plugin is not affiliated with them." },
@@ -474,6 +477,22 @@ export default async function plugin(bb: BbPluginApi) {
     { ownerActionRecheckMs: Math.max(1, cfg.ownerActionRecheckHours * 3_600_000), ownerActionStaleMs: Math.max(1, cfg.ownerActionStaleHours * 3_600_000), escalateMs: cfg.escalateMinutes * 60_000, timeoutPlanRule: cfg.timeoutPlanRule?.trim() ?? "", resendMs: cfg.resendMinutes * 60_000, owner: cfg.ownerName, pokemon: cfg.pokemon, monTheme: cfg.monTheme === "digimon" ? "digimon" : "pokemon", batchInbox: cfg.batchInbox, inboxDebounceMs: Math.min(60000, Math.max(0, cfg.inboxDebounceMs || 2000)), inboxGapMs: gapMs(cfg.inboxGapMs), inboxSteerAfterMs: steerMs(cfg.inboxSteerAfterMs), personas: loadPack(cfg.personaPack) },
   );
   validateTimeoutPlanRule = (id) => engine.timeoutPlanRuleProblem(id);
+  registerFactory(bb, () => cfg, {
+    agents: () => engine.agents(),
+    alarms: () => (db.prepare(`SELECT id, level, at, snapshot FROM alarms ORDER BY at DESC LIMIT 10`).all() as Array<{ id: string; level: string; at: number; snapshot: string }>).map((row) => {
+      let text = row.level;
+      try {
+        const s = JSON.parse(row.snapshot) as Record<string, unknown>;
+        const keyFor: Record<string, string> = { disk: "diskPct", swap: "swapPct", memory: "memPct", cpu: "cpuPct" };
+        const wanted = row.level === "ok" ? Object.values(keyFor) : row.level.split("+").map((m) => keyFor[m]).filter(Boolean);
+        const keys = wanted.length ? wanted : ["diskPct", "swapPct", "memPct", "cpuPct", "load1"];
+        const parts = keys.filter((k) => typeof s[k] === "number").map((k) => `${k.replace("Pct", "")} ${s[k]}%`);
+        if (typeof s.load1 === "number" && row.level === "ok") parts.push(`load ${s.load1}`);
+        text = parts.length ? parts.join("; ") : row.level;
+      } catch { text = row.level; }
+      return { id: row.id, level: row.level, at: row.at, text };
+    }),
+  });
   const openPrs = registerOpenPrs(bb, engine, () => cfg);
   const boardSince = registerBoardSince(bb, { db, engine, login: () => cfg.githubLogin, mark, sleep });
   const VIEW_PREFS = "viewPrefs";
@@ -3683,7 +3702,7 @@ export default async function plugin(bb: BbPluginApi) {
         hiddenTabs: cfg.hiddenTabs.split(",").map((t) => t.trim().toLowerCase()).filter(Boolean),
         pageBackground: pageBackground(cfg.pageBackground),
         contentWidth: contentWidth(cfg.contentWidth),
-        shown: shownUntilUsed({ boards: multiplayer.store.boards().length, queueSetUp: queueSetUp(reviewQueue.store.get(), cfg.reviewQueueDryRun !== false), gameboy: cfg.showGameBoy === true, cloud: cfg.showCloud === true }),
+        shown: shownUntilUsed({ boards: multiplayer.store.boards().length, queueSetUp: queueSetUp(reviewQueue.store.get(), cfg.reviewQueueDryRun !== false), gameboy: cfg.showGameBoy === true, cloud: cfg.showCloud === true, factory: cfg.showFactory !== false }),
         reviewQueueDryRun: cfg.reviewQueueDryRun !== false,
         projectNames,
       };

@@ -1,0 +1,236 @@
+import { execFile } from "node:child_process";
+import { open, readdir, readFile, stat } from "node:fs/promises";
+import { get as httpsGet } from "node:https";
+import { cpus } from "node:os";
+import { promisify } from "node:util";
+import { join } from "node:path";
+import { cpuDelta, parseCpuTimes, parseDf, parseDocker, parseFrozenLines, parseLaneReceipt, parseLaunched, parseLoadavg, parseMeminfo, parsePool, parseQaRuns, parseVmstat, pickServingReceipt, parseWrapperLine, rowsStateFromSignal, swapRatePerSecond } from "./parse.ts";
+import type { HostSnapshot } from "../host-contract.ts";
+
+const run = promisify(execFile);
+const POOL_PATH = "/workspace/.worktree-pool/pool.json";
+const MEGA_DIR = "/workspace/t/mega";
+const HEALTH_URL = "https://hatz-api-stack-cloudrun-preview20-167338238583.us-east4.run.app/health/version";
+const SLOT20_QUEUE_MD = "/home/ssm-user/.bb-machines/evosae.getbb.app/plugins/orchestrator/state/cos/bundles/slot20-queue.md";
+const QA_RUNS_DIR = "/workspace/qa-runs";
+const QA_RCPT_DIR = "/home/ssm-user/.bb-machines/evosae.getbb.app/thread-storage/thr_6ap8fuuk4d/rcpt";
+type Panel<T> = { ok: true; data: T } | { ok: false; reason: string };
+export const unavailableReason = (error: unknown): { ok: false; reason: string } => {
+  const code = (error as { code?: unknown })?.code;
+  if (code === "ENOENT") return { ok: false, reason: "not found (ENOENT)" };
+  if (code === "EACCES" || code === "EPERM") return { ok: false, reason: "permission denied" };
+  return { ok: false, reason: error instanceof Error ? error.message.split("\n")[0]!.slice(0, 160) : String(error).slice(0, 160) };
+};
+const settle = async <T>(read: () => Promise<T>): Promise<Panel<T>> => {
+  try { return { ok: true, data: await read() }; } catch (error) { return unavailableReason(error); }
+};
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+async function dfText(args: string[]): Promise<string> {
+  const { stdout } = await run("df", args, { timeout: 8000, maxBuffer: 1024 * 1024 });
+  return String(stdout);
+}
+async function dockerText(args: string[]): Promise<string> {
+  const { stdout } = await run("docker", args, { timeout: 8000, maxBuffer: 1024 * 1024 });
+  return String(stdout);
+}
+async function readPoolText(): Promise<string> {
+  return readFile(POOL_PATH, "utf8");
+}
+async function readDisk() {
+  const [root, workspace, tmp] = await Promise.all([dfText(["-P", "-h", "/"]), dfText(["-P", "-h", "/workspace"]), dfText(["-i", "-P", "/tmp"])]);
+  const mounts = [...parseDf(root), ...parseDf(workspace)];
+  const inodeRows = parseDf(tmp);
+  const first = inodeRows[0];
+  return { mounts, tmpInodes: first ? { filesystem: first.filesystem, usedI: first.used, availI: first.avail, percent: first.percent, mount: first.mount } : null };
+}
+async function readCpu() {
+  const beforeText = await readFile("/proc/stat", "utf8");
+  const [loadText] = await Promise.all([readFile("/proc/loadavg", "utf8"), sleep(1000)]);
+  const afterText = await readFile("/proc/stat", "utf8");
+  const delta = cpuDelta(parseCpuTimes(beforeText), parseCpuTimes(afterText));
+  const load = parseLoadavg(loadText);
+  return { ...delta, ...load, cores: cpus().length };
+}
+async function readMemory() {
+  const vmBefore = await readFile("/proc/vmstat", "utf8");
+  await sleep(1000);
+  const [memAfter, vmAfter] = await Promise.all([readFile("/proc/meminfo", "utf8"), readFile("/proc/vmstat", "utf8")]);
+  const mem = parseMeminfo(memAfter);
+  const swapTotalKb = mem.SwapTotal ?? 0;
+  const swapFreeKb = mem.SwapFree ?? 0;
+  const swapPct = swapTotalKb > 0 ? Math.round((1000 * (swapTotalKb - swapFreeKb)) / swapTotalKb) / 10 : 0;
+  return {
+    memTotalKb: mem.MemTotal ?? 0,
+    memAvailableKb: mem.MemAvailable ?? 0,
+    swapTotalKb,
+    swapFreeKb,
+    swapPct,
+    swapPagesPerSec: swapRatePerSecond(parseVmstat(vmBefore), parseVmstat(vmAfter), 1),
+  };
+}
+async function readPool() {
+  const [text, info] = await Promise.all([readPoolText(), stat(POOL_PATH)]);
+  const slots = parsePool(text);
+  return {
+    updatedAt: Math.round(info.mtimeMs),
+    total: slots.length,
+    available: slots.filter((s) => s.status === "available").length,
+    leased: slots.filter((s) => s.status === "leased").length,
+    quarantined: slots.filter((s) => s.status === "quarantined").length,
+    slots,
+  };
+}
+async function readDocker() {
+  return { containers: parseDocker(await dockerText( ["ps", "-a", "--format", "json"])) };
+}
+function fetchLiveSha(): Promise<string | null> {
+  return new Promise((resolve) => {
+    const req = httpsGet(HEALTH_URL, { timeout: 5000 }, (res) => {
+      if (res.statusCode !== 200) { res.resume(); resolve(null); return; }
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk: string) => { body += chunk; });
+      res.on("end", () => {
+        try { const parsed = JSON.parse(body) as Record<string, unknown>; resolve(typeof parsed.source_sha === "string" ? parsed.source_sha : null); }
+        catch { resolve(null); }
+      });
+    });
+    req.on("timeout", () => { req.destroy(); resolve(null); });
+    req.on("error", () => resolve(null));
+  });
+}
+async function readCloudPreview() {
+  const [liveSha, dirNames] = await Promise.all([fetchLiveSha(), readdir(MEGA_DIR)]);
+  const candidates = [];
+  const runNames = new Set<string>();
+  for (const name of dirNames) {
+    if (!name.endsWith("-run")) continue;
+    const candidatePath = join(MEGA_DIR, name, "lane-receipt.json");
+    const info = await stat(candidatePath).catch(() => null);
+    if (!info) continue;
+    runNames.add(name.slice(0, -4));
+    const receipt = parseLaneReceipt(await readFile(candidatePath, "utf8").catch(() => ""));
+    if (receipt.laneRef) candidates.push({ ...receipt, readAtMs: Math.round(info.mtimeMs), dirName: name });
+  }
+  const { chosen, verified } = pickServingReceipt(candidates, liveSha);
+  if (!chosen) throw new Error("no lane-receipt.json under /workspace/t/mega");
+  const preparingAll: Array<{ name: string; mtime: number }> = [];
+  for (const name of dirNames) {
+    if (!name.endsWith("-briefs")) continue;
+    const bundle = name.slice(0, -7);
+    if (runNames.has(bundle)) continue;
+    const info = await stat(join(MEGA_DIR, name)).catch(() => null);
+    if (info) preparingAll.push({ name: bundle, mtime: info.mtimeMs });
+  }
+  preparingAll.sort((a, b) => b.mtime - a.mtime);
+  const frozen = await readFile(SLOT20_QUEUE_MD, "utf8").then(parseFrozenLines, () => []);
+  let latestRunDir: string | null = null;
+  let latestRunAt: number | null = null;
+  try {
+    for (const name of await readdir(QA_RUNS_DIR)) {
+      if (!name.startsWith("slot20")) continue;
+      const info = await stat(join(QA_RUNS_DIR, name)).catch(() => null);
+      if (info && (latestRunAt === null || info.mtimeMs > latestRunAt)) { latestRunAt = Math.round(info.mtimeMs); latestRunDir = name; }
+    }
+  } catch { latestRunDir = null; latestRunAt = null; }
+  let signalAt: number | null = null;
+  const tmpRoots: string[] = [];
+  try {
+    for (const wt of await readdir("/workspace/bb-worktrees")) {
+      tmpRoots.push(join("/workspace/bb-worktrees", wt, ".tmp"));
+      for (const sub of await readdir(join("/workspace/bb-worktrees", wt)).catch(() => [])) tmpRoots.push(join("/workspace/bb-worktrees", wt, sub, ".tmp"));
+    }
+  } catch { tmpRoots.length = 0; }
+  for (const qaDir of tmpRoots) {
+    {
+      for (const entry of await readdir(qaDir).catch(() => [])) {
+        if (!entry.startsWith("qa-")) continue;
+        const receiptInfo = await stat(join(qaDir, entry, "lane-receipt.json")).catch(() => null);
+        if (!receiptInfo) continue;
+        const candidate = parseLaneReceipt(await readFile(join(qaDir, entry, "lane-receipt.json"), "utf8").catch(() => ""));
+        if (candidate.integrationSha !== chosen.integrationSha) continue;
+        const logInfo = await stat(join(qaDir, entry, "gates", "driver-launch2.log")).catch(() => null);
+        if (logInfo && (signalAt === null || logInfo.mtimeMs > signalAt)) signalAt = logInfo.mtimeMs;
+      }
+    }
+  }
+  const rowsState = rowsStateFromSignal(signalAt, Date.now());
+  return {
+    branch: chosen.laneRef,
+    servingSha: chosen.integrationSha,
+    baseSha: chosen.baseSha,
+    readAt: new Date(chosen.readAtMs).toISOString(),
+    members: chosen.members,
+    verified,
+    rowsState,
+    rowsSignalAt: signalAt === null ? null : Math.round(signalAt),
+    liveSha,
+    preparing: preparingAll.slice(0, 3).map((entry) => entry.name),
+    preparingCount: preparingAll.length,
+    frozen,
+    latestRunDir,
+    latestRunAt,
+  };
+}
+async function readTail(path: string, bytes: number): Promise<string> {
+  const handle = await open(path, "r");
+  try {
+    const info = await handle.stat();
+    const start = Math.max(0, info.size - bytes);
+    const length = info.size - start;
+    const buffer = Buffer.alloc(length);
+    const { bytesRead } = await handle.read(buffer, 0, length, start);
+    return buffer.subarray(0, bytesRead).toString("utf8");
+  } finally { await handle.close(); }
+}
+async function readQaQueue() {
+  const q2Text = await readFile(join(QA_RCPT_DIR, "q2.txt"), "utf8");
+  const wrappers = q2Text.split(/\r?\n/).map((l) => l.trim()).filter((l) => /^w\d+$/.test(l)).slice(0, 50);
+  const queued = [];
+  for (const wrapper of wrappers) {
+    const script = await readFile(join(QA_RCPT_DIR, `${wrapper}.sh`), "utf8").catch(() => "");
+    const line7 = script.split(/\r?\n/)[6] ?? "";
+    const parsed = parseWrapperLine(line7);
+    if (parsed) queued.push({ wrapper, ...parsed });
+  }
+  const [runsText, q2Out] = await Promise.all([
+    readTail(join(QA_RCPT_DIR, "runs.txt"), 256 * 1024),
+    readFile(join(QA_RCPT_DIR, "q2.out"), "utf8").catch(() => ""),
+  ]);
+  const parsed = parseQaRuns(runsText);
+  const running = [];
+  for (const candidate of parsed.running) {
+    const home = candidate.home || `/dev/shm/receipts/${candidate.lane}`;
+    const info = await stat(home).catch(() => null);
+    if (info?.isDirectory()) running.push({ lane: candidate.lane, pr: candidate.pr, sha: candidate.sha, startedAt: candidate.startedAt });
+  }
+  const [q2Info, runsInfo] = await Promise.all([stat(join(QA_RCPT_DIR, "q2.txt")), stat(join(QA_RCPT_DIR, "runs.txt"))]);
+  return {
+    queued,
+    running,
+    results: parsed.results,
+    lastLaunched: parseLaunched(q2Out),
+    queueUpdatedAt: Math.round(Math.max(q2Info.mtimeMs, runsInfo.mtimeMs)),
+  };
+}
+export async function readFactoryHost(): Promise<HostSnapshot> {
+  const [disk, cpuMemory, poolResult, docker] = await Promise.all([
+    settle(readDisk),
+    Promise.all([settle(readCpu), settle(readMemory)]),
+    settle(readPool),
+    settle(readDocker),
+  ]);
+  const [cpu, memory] = cpuMemory;
+  const preview = await settle(readCloudPreview);
+  const qaQueue = await settle(readQaQueue);
+  return {
+    takenAt: Date.now(),
+    disk,
+    cpu,
+    memory,
+    pool: poolResult,
+    docker,
+    preview,
+    qaQueue,
+  };
+}
