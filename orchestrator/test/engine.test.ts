@@ -142,8 +142,10 @@ test("complaint listing sorts by total minutes and reports omitted groups and fi
 test("complaint filings preserve plain words and redact secret-shaped text before storage", () => {
   const s = setup();
   const complaints = s.e.complaints;
-  const plain = complaints.act(s.worker, { ...complaintInput, what: "basic setup failed" });
+  const plain = complaints.act(s.worker, { ...complaintInput, what: "setup failed twice" });
   assert.match(plain, /^complaint-[0-9]+$/);
+  const wordy = complaints.act(s.worker, { ...complaintInput, what: "basic setup failed" });
+  assert.match(wordy, /text was redacted/);
   const redacted = complaints.act(s.worker, {
     ...complaintInput,
     what: "token: expired",
@@ -152,12 +154,13 @@ test("complaint filings preserve plain words and redact secret-shaped text befor
   });
   assert.match(redacted, /text was redacted/);
   const mine = complaints.act(s.worker, { mine: true });
-  assert.match(mine, /basic setup failed/);
+  assert.match(mine, /setup failed twice/);
+  assert.match(mine, /basic \[redacted\] failed/);
   assert.match(mine, /token: \[redacted\]/);
   assert.match(mine, /Bearer \[redacted\]/);
   assert.match(mine, /password=\[redacted\]/);
   assert.doesNotMatch(mine, /AbcdEFGH12345678|example-credential/);
-  assert.doesNotMatch(s.logs.join("\n"), /basic setup failed|AbcdEFGH12345678|example-credential/);
+  assert.doesNotMatch(s.logs.join("\n"), /setup failed|AbcdEFGH12345678|example-credential/);
 });
 
 test("a thread's question goes to its lead, never straight to the CoS or the owner", async () => {
