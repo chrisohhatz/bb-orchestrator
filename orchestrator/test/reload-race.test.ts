@@ -9,8 +9,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import plugin from "../server.ts";
 import { Engine, type DeliverResult } from "../core/engine.ts";
+import { testScratchDir } from "./scratch.ts";
 
-const SCRATCH = join(import.meta.dirname, "..", ".scratch-test");
+const SCRATCH = testScratchDir();
 mkdirSync(SCRATCH, { recursive: true });
 const roots: string[] = [];
 after(() => {

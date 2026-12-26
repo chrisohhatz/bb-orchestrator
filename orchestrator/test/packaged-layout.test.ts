@@ -7,9 +7,10 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symli
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { GUIDE_IMAGE, WRITES } from "../contract.ts";
+import { testScratchDir } from "./scratch.ts";
 
 const PLUGIN = join(import.meta.dirname, "..");
-const SCRATCH = join(PLUGIN, ".scratch-test");
+const SCRATCH = testScratchDir();
 mkdirSync(SCRATCH, { recursive: true });
 const roots: string[] = [];
 after(() => {

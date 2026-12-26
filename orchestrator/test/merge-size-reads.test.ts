@@ -8,8 +8,9 @@ import { join } from "node:path";
 import plugin from "../server.ts";
 import { Engine, type DeliverResult, type PrResult } from "../core/engine.ts";
 import { atMost, cardSize, SIZE_READ_MS, SIZE_READS_AT_ONCE, within } from "../core/merge-size.ts";
+import { testScratchDir } from "./scratch.ts";
 
-const SCRATCH = join(import.meta.dirname, "..", ".scratch-test");
+const SCRATCH = testScratchDir();
 mkdirSync(SCRATCH, { recursive: true });
 const roots: string[] = [];
 after(() => {

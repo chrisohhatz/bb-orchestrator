@@ -16,9 +16,10 @@ import { WRITES } from "../contract.ts";
 import { checkBaseBranch } from "../host.ts";
 import { registerSettingDescriptors } from "@get-bb/plugin-sdk/internal/host-policy";
 import { z } from "zod";
+import { testScratchDir } from "./scratch.ts";
 
 // Scratch space inside the worktree (git-ignored): never the system temp folder, never a real projects folder.
-const SCRATCH = join(import.meta.dirname, "..", ".scratch-test");
+const SCRATCH = testScratchDir();
 mkdirSync(SCRATCH, { recursive: true });
 const roots: string[] = [];
 const scratch = (name: string) => {

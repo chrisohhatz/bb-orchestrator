@@ -9,9 +9,10 @@ import { Engine, type DeliverResult } from "../core/engine.ts";
 import { WRITES } from "../contract.ts";
 import { moveSelection } from "../core/move.ts";
 import { nudgeText } from "../core/batch-inbox.ts";
+import { testScratchDir } from "./scratch.ts";
 
 // Scratch space inside the worktree (git-ignored): never the system temp folder, never a real projects folder.
-const SCRATCH = join(import.meta.dirname, "..", ".scratch-test");
+const SCRATCH = testScratchDir();
 mkdirSync(SCRATCH, { recursive: true });
 const roots: string[] = [];
 after(() => {

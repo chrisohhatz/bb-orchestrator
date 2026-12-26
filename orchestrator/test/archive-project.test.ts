@@ -11,8 +11,9 @@ import { join } from "node:path";
 import { Engine, type DeliverResult } from "../core/engine.ts";
 import { type Candidate, cascadeFrom, type Facts, inFlightLines, inFlightRefusal, type Link, restoreLead, settleInBb } from "../core/archive-project.ts";
 import type { Verdict } from "../core/clean.ts";
+import { testScratchDir } from "./scratch.ts";
 
-const SCRATCH = join(import.meta.dirname, "..", ".scratch-test");
+const SCRATCH = testScratchDir();
 mkdirSync(SCRATCH, { recursive: true });
 const roots: string[] = [];
 after(() => {

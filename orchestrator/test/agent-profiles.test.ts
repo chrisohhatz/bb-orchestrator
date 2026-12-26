@@ -10,8 +10,9 @@ import { checked, spawnSelection } from "../core/provider.ts";
 import { matchPlanThreadSpec } from "../core/profiles.ts";
 import { resolveJobProfileWithFallbacks } from "../core/readiness.ts";
 import { WRITES } from "../contract.ts";
+import { testScratchDir } from "./scratch.ts";
 
-const SCRATCH = join(import.meta.dirname, "..", ".scratch-test");
+const SCRATCH = testScratchDir();
 mkdirSync(SCRATCH, { recursive: true });
 const roots: string[] = [];
 after(() => {

@@ -7,8 +7,9 @@ import { appendFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileS
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { filterIgnoredWork, isEnvironmentDestroyed, isEnvironmentGoneError, listIgnoredWork, remoteBranchFor, worktreeVerdict, type WorkspaceRead } from "../core/clean.ts";
+import { testScratchDir } from "./scratch.ts";
 
-const SCRATCH = join(import.meta.dirname, "..", ".scratch-test");
+const SCRATCH = testScratchDir();
 const roots: string[] = [];
 after(() => {
   for (const r of roots) rmSync(r, { recursive: true, force: true });

@@ -8,6 +8,7 @@ import { join } from "node:path";
 import plugin from "../server.ts";
 import { Engine, ORPHAN_SETTLE_MS } from "../core/engine.ts";
 import { prune } from "../core/retention.ts";
+import { testScratchDir } from "./scratch.ts";
 
 type Thread = { id: string; projectId: string; environmentId: string | null; providerId?: string; title: string; lastReadAt: number | null; latestAttentionAt: null; status: string; archivedAt: number | null };
 type Tool = { name: string; execute: (p: unknown, ctx: { threadId: string }) => Promise<{ content: { text: string }[]; isError?: boolean }> };
@@ -711,7 +712,7 @@ test("an offline host, a timeout, a permission error and another unavailable rea
 
 // Ignored work files under .git/info/exclude (like /library/ or uncopied .agent-project/) must block orch_resolve, while ignored deps/caches and root exempt notes still resolve.
 test("orch_resolve refuses ignored work files naming their paths, and allows ignored deps/caches and exempt root notes", async () => {
-  const scratch = join(import.meta.dirname, "..", ".scratch-test");
+  const scratch = testScratchDir();
   mkdirSync(scratch, { recursive: true });
   const repo = mkdtempSync(join(scratch, "resolve-ignored-"));
   roots.push(repo);
@@ -750,7 +751,7 @@ test("orch_resolve refuses ignored work files naming their paths, and allows ign
 
 // orch_resolve's discard_ignored escape hatch skips only the ignored-file check after reading the refusal, never uncommitted or unpushed checks.
 test("orch_resolve discard_ignored skips ignored-file refusal but never excuses uncommitted or unpushed work", async () => {
-  const scratch = join(import.meta.dirname, "..", ".scratch-test");
+  const scratch = testScratchDir();
   mkdirSync(scratch, { recursive: true });
   const repo = mkdtempSync(join(scratch, "resolve-discard-"));
   roots.push(repo);

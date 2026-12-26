@@ -18,8 +18,9 @@ import { JOBS, jobRefusal, jobsView, readingTime, settingCommand, watchText, typ
 import { parseWaitReading } from "../core/open-prs.ts";
 import { cleanTsx, importTsx, stubSdkApp } from "./tsx-render.ts";
 import * as sdkApp from "./sdk-app-stub.ts";
+import { testScratchDir } from "./scratch.ts";
 
-const SCRATCH = join(import.meta.dirname, "..", ".scratch-test");
+const SCRATCH = testScratchDir();
 mkdirSync(SCRATCH, { recursive: true });
 const roots: string[] = [];
 after(() => {

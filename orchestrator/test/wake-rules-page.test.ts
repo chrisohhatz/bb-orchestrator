@@ -7,8 +7,9 @@ import plugin from "../server.ts";
 import { Engine } from "../core/engine.ts";
 import { WRITES } from "../contract.ts";
 import { ALWAYS_HIGH_KINDS, CONFIGURABLE_WAKE_KINDS } from "../core/wake-rules.ts";
+import { testScratchDir } from "./scratch.ts";
 
-const SCRATCH = join(import.meta.dirname, "..", ".scratch-test");
+const SCRATCH = testScratchDir();
 mkdirSync(SCRATCH, { recursive: true });
 const roots: string[] = [];
 after(() => {

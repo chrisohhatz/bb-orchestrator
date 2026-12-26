@@ -5,7 +5,7 @@ import { execFile } from "node:child_process";
 import { runGroup } from "./core/run-group.ts";
 import { randomUUID } from "node:crypto";
 import { type PinApi, carryPin, cliRun, setupSidebar } from "./core/sidebar.ts";
-import { chmodSync, closeSync, cpSync, createReadStream, openSync, readdirSync, readSync, rmSync, statSync } from "node:fs";
+import { chmodSync, closeSync, cpSync, createReadStream, lstatSync, openSync, readdirSync, readSync, rmSync, statSync } from "node:fs";
 import { Readable } from "node:stream";
 import { approveBody, type DeliverableFolders, type DeliverableRows, GUIDE_IMAGE, PROOF_ROUTE, type ProjectOrder, type ProjectOrderPref, type ProjectOrderPreviews, projectOrderSetBody, requestChangesBody, secretBody, type Pathways, type PathwaysErrorKind } from "./contract.ts";
 import { projectIssues, pathwaysAhead, pathwaysMap, linkPathwaysDecisions, attachPathwaysPreflight, draftPathwaysDecision, summarizePathwaysRetro, pathwaysDecisionKey, submitPathwaysDecision, mapPathwaysLimited, selectPathwaysMap, type PathwaysCard, type PathwaysIssue } from "./core/pathways.ts";
@@ -390,6 +390,21 @@ export default async function plugin(bb: BbPluginApi) {
     isOwnInboxNotice(bb.pluginId, originPluginId, input);
 
   const compactDrains = new Map<string, { promise: Promise<void>; resolve: () => void }>();
+  const loggedMissingWorktrees = new Set<string>();
+
+  async function wakeWorktreeMissing(environmentId: string | null | undefined): Promise<boolean> {
+    if (!environmentId) return false;
+    try {
+      const env = await bb.sdk.environments.get({ environmentId });
+      const path = env?.path;
+      if (!path || !isAbsolute(path) || !(env.isWorktree || env.workspaceProvisionType === "managed-worktree")) return false;
+      if (!env.hostId || env.hostId !== await localHostId() || lstatSync(path, { throwIfNoEntry: false })) return false;
+      const status = await gitCall("workspaceStatus", { environmentId }) as WorkspaceRead;
+      return isWorktreeGone(status) && lstatSync(path, { throwIfNoEntry: false }) === undefined;
+    } catch {
+      return false;
+    }
+  }
 
   async function deliver(threadId: string, text: string, item: { sender: string; id?: string; kind?: string; body?: string; wake?: WakeMeta }): Promise<DeliverResult> {
     const agent = engine.agentByThread(threadId);
@@ -399,6 +414,18 @@ export default async function plugin(bb: BbPluginApi) {
     if ((t as { archivedAt?: number | null }).archivedAt) return { delivery: "held", why: "archived" };
     const sender = engine.agentByAddress(item.sender);
     const wake = !!item.id?.startsWith("wake:");
+    if (wake) {
+      const missing = await wakeWorktreeMissing((t as { environmentId?: string | null }).environmentId);
+      if (disposed) return { delivery: "held", why: "the plugin is stopping" };
+      if (missing) {
+        const why = "worktree folder removed";
+        if (!loggedMissingWorktrees.has(threadId)) {
+          loggedMissingWorktrees.add(threadId);
+          bb.log.info(`inbox wake held for ${threadId}: ${why}`);
+        }
+        return { delivery: "held", why };
+      }
+    }
     const nudge = !!item.id?.startsWith("nudge:");
     const images = wake
       ? (item.wake?.ownerItemIds ?? []).flatMap((id) => engine.directImagesOf(id))
