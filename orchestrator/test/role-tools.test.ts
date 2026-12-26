@@ -7,8 +7,9 @@ import plugin from "../server.ts";
 import { Engine } from "../core/engine.ts";
 import { roleToolsChanges } from "../core/role-tools.ts";
 import type { Role } from "../core/model.ts";
+import { testScratchDir } from "./scratch.ts";
 
-const SCRATCH = join(import.meta.dirname, "..", ".scratch-test");
+const SCRATCH = testScratchDir();
 mkdirSync(SCRATCH, { recursive: true });
 const roots: string[] = [];
 after(() => {

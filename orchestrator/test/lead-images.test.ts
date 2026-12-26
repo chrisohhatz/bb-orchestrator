@@ -16,8 +16,9 @@ import { imagesNote, safeName, sniff, withImages, wordsOf } from "../core/direct
 import { admit, canSend, imageFiles } from "../app/lead-images.ts";
 import { directWrite, imageWrite } from "../app/lead-chat.ts";
 import { chatPreview } from "../app/command-center.ts";
+import { testScratchDir } from "./scratch.ts";
 
-const SCRATCH = join(import.meta.dirname, "..", ".scratch-test");
+const SCRATCH = testScratchDir();
 mkdirSync(SCRATCH, { recursive: true });
 const roots: string[] = [];
 const scratch = (name: string) => {

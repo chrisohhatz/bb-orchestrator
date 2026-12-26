@@ -7,8 +7,9 @@ import plugin, { isOwnInboxNotice } from "../server.ts";
 import { Engine } from "../core/engine.ts";
 import { BatchInbox, INBOX_READ_BUDGET, WAKE_DIGEST_CAP, WAKE_VISIBLE_CAP, inboxResponseBytes } from "../core/batch-inbox.ts";
 import { WRITES } from "../contract.ts";
+import { testScratchDir } from "./scratch.ts";
 
-const SCRATCH = join(import.meta.dirname, "..", ".scratch-test");
+const SCRATCH = testScratchDir();
 mkdirSync(SCRATCH, { recursive: true });
 const roots: string[] = [];
 afterEach(() => {
@@ -25,6 +26,10 @@ function host(opts: {
   steerAfterMs?: number;
   imagePath?: string;
   updateThrowsSync?: boolean;
+  archivedAt?: (threadId: string) => number | null;
+  environmentId?: (threadId: string) => string | null;
+  environment?: (environmentId: string) => { path?: string; hostId: string; isWorktree: boolean };
+  workspaceStatus?: () => unknown;
 } = {}) {
   const root = mkdtempSync(join(SCRATCH, "quiet-wakes-"));
   roots.push(root);
@@ -35,6 +40,7 @@ function host(opts: {
   const sends: SentCall[] = [];
   const updates: QueuedUpdate[] = [];
   const warnings: string[] = [];
+  const info: string[] = [];
   const listeners = new Map<string, ((ev: any) => void)[]>();
   const tools: Record<string, { execute: (p: unknown, ctx: { threadId: string }) => Promise<any> }> = {};
   let contribute: ((ctx: { threadId?: string }) => string | null) | undefined;
@@ -60,7 +66,13 @@ function host(opts: {
           updates.push(args[0]);
           return Promise.resolve({ ok: true });
         }
-        if (p === "threads.get") return Promise.resolve({ id: args[0].threadId, status: statusOf(args[0].threadId), archivedAt: null, projectId: "bbp-1" });
+        if (p === "threads.get") {
+          const threadId = args[0].threadId;
+          return Promise.resolve({ id: threadId, status: statusOf(threadId), archivedAt: opts.archivedAt?.(threadId) ?? null, projectId: "bbp-1", environmentId: opts.environmentId?.(threadId) ?? null });
+        }
+        if (p === "environments.get") return Promise.resolve().then(() => opts.environment?.(args[0].environmentId));
+        if (p === "system.config") return Promise.resolve({ primaryHostId: "host-1" });
+        if (p === "plugins.callRpc" && args[0].method === "workspaceStatus") return Promise.resolve(opts.workspaceStatus?.());
         if (p === "threads.list") return Promise.resolve([]);
         if (p === "threads.uploadImage" && opts.imagePath) return Promise.resolve({ type: "localImage", path: opts.imagePath });
         if (/\.list$/.test(p)) return Promise.resolve([]);
@@ -109,7 +121,7 @@ function host(opts: {
           };
         if (k === "http") return { route: (_m: string, path: string, handler: (c: any) => Promise<Response>) => routes.set(path, handler) };
         if (k === "background") return { service: (name: string, s: { start: (signal: AbortSignal) => Promise<void> }) => services.set(name, s) };
-        if (k === "log") return { info: () => {}, warn: (m: string) => warnings.push(String(m)), error: () => {} };
+        if (k === "log") return { info: (m: string) => info.push(String(m)), warn: (m: string) => warnings.push(String(m)), error: () => {} };
         return noop;
       },
     },
@@ -130,7 +142,7 @@ function host(opts: {
     });
     return (await res.json()) as { ok: boolean; result?: any; error?: { message: string } };
   };
-  return { bb, db, sends, updates, warnings, emit, tools, post, services, root, instructions: (threadId: string) => contribute?.({ threadId }) ?? null };
+  return { bb, db, sends, updates, warnings, info, emit, tools, post, services, root, instructions: (threadId: string) => contribute?.({ threadId }) ?? null };
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -143,8 +155,26 @@ const flushUntil = async (h: ReturnType<typeof host>, tid: string, check: () => 
 const visibleParts = (s: SentCall) => s.input.filter((p) => p.visibility !== "agent-only");
 const hiddenParts = (s: SentCall) => s.input.filter((p) => p.visibility === "agent-only");
 
-test("idle wakes without owner mail go 100% agent-only for CoS, lead, and worker thread", async () => {
-  const h = host({ status: "idle" });
+test("idle wakes hold for archived or missing worktrees and deliver agent-only when available", async () => {
+  let worktree = "";
+  let archivedAt: number | null = 1;
+  let restoreOnRead = false;
+  let workspaceReads = 0;
+  const h = host({
+    status: "idle",
+    archivedAt: (id) => id === "T-w1" ? archivedAt : null,
+    environmentId: (threadId) => threadId,
+    environment: (id) => {
+      if (id === "T-cos") throw new Error("bb environment lookup unavailable");
+      return { hostId: "host-1", isWorktree: true, path: id === "T-lead" ? undefined : worktree };
+    },
+    workspaceStatus: () => {
+      workspaceReads++;
+      if (restoreOnRead) mkdirSync(worktree);
+      return { outcome: "unavailable", failure: { code: "path_not_found", workspacePath: worktree } };
+    },
+  });
+  worktree = join(h.root, "removed-worktree");
   const e = new Engine(h.db as never, { now: Date.now, deliver: async () => ({ delivery: "sent" }), mirror: () => {}, changed: () => {}, log: () => {} });
   const cos = e.register("T-cos", "cos", null);
   e.createProject("demo", "normal", "cos", "demo", "Demo.");
@@ -153,12 +183,33 @@ test("idle wakes without owner mail go 100% agent-only for CoS, lead, and worker
   for (const a of [cos, lead, worker]) e.setStatus(a.threadId, "idle");
   await plugin(h.bb);
 
+  await h.tools.orch_send!.execute({ to: worker.address, text: "task from lead", severity: "ACTION" }, { threadId: lead.threadId });
+  const wake = () => h.db.prepare("SELECT state, attempts, due_at FROM inbox_wakes WHERE recipient=?").get(worker.address);
+  const expectHeld = async (reason: string) => {
+    const due = wake()?.due_at;
+    await flushUntil(h, cos.threadId, () => wake()?.due_at !== due || h.sends.length > 0);
+    assert.equal(h.sends.length, 0, `bb must receive no send for ${reason}`);
+    assert.equal(wake()?.state, "pending");
+    assert.equal(wake()?.attempts, 0);
+    assert.notEqual(wake()?.due_at, due);
+  };
+  await expectHeld("the archived thread");
+  assert.equal(workspaceReads, 0);
+  archivedAt = null;
+  await expectHeld("the removed worktree");
+  await expectHeld("the still-missing worktree");
+  assert.ok(workspaceReads >= 2);
+  const removedLogs = () => [...h.info, ...h.warnings].filter((line) => line.includes(worker.threadId) && line.includes("worktree folder removed"));
+  assert.equal(removedLogs().length, 1);
+  assert.ok(!h.warnings.some((line) => line.includes("failed")));
+
+  restoreOnRead = true;
   await h.tools.orch_send!.execute({ to: "cos", text: "status update from lead", severity: "ACTION" }, { threadId: lead.threadId });
   await h.tools.orch_send!.execute({ to: "lead:demo", text: "plan from cos", severity: "ACTION" }, { threadId: cos.threadId });
-  await h.tools.orch_send!.execute({ to: "thread:demo:1", text: "task from lead", severity: "ACTION" }, { threadId: lead.threadId });
   await flushUntil(h, cos.threadId, () =>
     ["T-cos", "T-lead", "T-w1"].every((tid) => h.sends.some((x) => x.threadId === tid && x.input.some((p) => p.text?.includes("Inbox wake")))),
   );
+  assert.equal(removedLogs().length, 1);
 
   for (const [tid, expected] of [
     ["T-cos", "status update from lead"],

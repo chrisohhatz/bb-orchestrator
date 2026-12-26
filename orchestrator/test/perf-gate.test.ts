@@ -5,8 +5,9 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 // @ts-expect-error a plain .mjs module of the e2e gate
 import { median, runFailures } from "./e2e/perf-budget.mjs";
+import { testScratchDir } from "./scratch.ts";
 
-const SCRATCH = join(import.meta.dirname, "..", ".scratch-test");
+const SCRATCH = testScratchDir();
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "perf-gate-"));
 after(() => rmSync(dir, { recursive: true, force: true }));

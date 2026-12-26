@@ -7,8 +7,9 @@ import plugin from "../server.ts";
 import { Engine } from "../core/engine.ts";
 import { checkBaseBranch } from "../host.ts";
 import { registerSettingDescriptors } from "@get-bb/plugin-sdk/internal/host-policy";
+import { testScratchDir } from "./scratch.ts";
 
-const SCRATCH = join(import.meta.dirname, "..", ".scratch-test");
+const SCRATCH = testScratchDir();
 mkdirSync(SCRATCH, { recursive: true });
 const roots: string[] = [];
 const stops: AbortController[] = [];

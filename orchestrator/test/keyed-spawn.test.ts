@@ -5,8 +5,9 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:
 import { join } from "node:path";
 import { Engine } from "../core/engine.ts";
 import { FINISH_TRIES, INTENT_WINDOW_MS, IntentRunner, intentKey, threadCreateIdempotency, type CreatedThread, type IntentPorts } from "../core/keyed-spawn.ts";
+import { testScratchDir } from "./scratch.ts";
 
-const SCRATCH = join(import.meta.dirname, "..", ".scratch-test");
+const SCRATCH = testScratchDir();
 mkdirSync(SCRATCH, { recursive: true });
 const roots: string[] = [];
 after(() => {
