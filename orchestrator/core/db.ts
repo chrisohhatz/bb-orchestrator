@@ -670,6 +670,33 @@ export const MIGRATIONS: string[] = [
   `CREATE INDEX IF NOT EXISTS spawns_task ON spawns (task)`,
   `ALTER TABLE job_profile_map ADD COLUMN fallbacks_json TEXT`,
   `CREATE INDEX IF NOT EXISTS events_pr_ref_nocase_at ON events (ref COLLATE NOCASE, at DESC, seq DESC) WHERE kind = 'pr'`,
+  `CREATE TABLE complaints (
+     id INTEGER PRIMARY KEY,
+     filer TEXT NOT NULL,
+     filer_role TEXT NOT NULL,
+     project TEXT,
+     thread_id TEXT NOT NULL,
+     kind TEXT NOT NULL,
+     what TEXT NOT NULL,
+     minutes_lost INTEGER NOT NULL,
+     where_type TEXT NOT NULL,
+     where_ref TEXT NOT NULL,
+     times INTEGER NOT NULL,
+     idea TEXT,
+     filed_at INTEGER NOT NULL,
+     group_name TEXT,
+     grouped_by TEXT,
+     grouped_at INTEGER,
+     outcome TEXT CHECK (outcome IN ('planned', 'fixed', 'wont_fix')),
+     owner TEXT,
+     note TEXT,
+     settled_by TEXT,
+     settled_at INTEGER,
+     outcome_version INTEGER NOT NULL DEFAULT 0,
+     outcome_read_at INTEGER
+   );
+   CREATE INDEX complaints_by_filer ON complaints (thread_id, filed_at);
+   CREATE INDEX complaints_by_group ON complaints (group_name)`,
 ];
 
 /** better-sqlite3 says `open`, node:sqlite `isOpen`; a Db that says neither counts as open. */

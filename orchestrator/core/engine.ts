@@ -21,6 +21,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { extname, isAbsolute, sep } from "node:path";
 import { type Db, isOpen, migrate, prepareHinted, tx } from "./db.ts";
+import { Complaints, complaintOutcomeText } from "./complaints.ts";
 import type { MonTheme } from "../digimon.ts";
 import { MON_POOLS, baseOf, builtInMon, familyThreads, formAt, levelFor, monByName, pickMon, pickPackThread, pickType, setPackLines, shownStage, specialtyLines, themedFormAt, typeFamily, type Mon, type MonType, type PackLine } from "../mons.ts";
 import { agentPersona, assignPersonas, type AgentPersona, type Persona, type PersonaPack } from "../personas.ts";
@@ -196,7 +197,7 @@ const toMove = (r: RoleMoveRow): RoleMove => {
 /** What a committed move leaves in `failed` until its cleanup has run once. */
 export const MOVE_CLEANUP_PENDING = "the old thread's cleanup hasn't run yet";
 
-export type DeliverResult = { delivery: "sent" } | { delivery: "queued"; queuedMessageId: string } | { delivery: "held"; why: string };
+export type DeliverResult = { delivery: "sent"; digestShown?: boolean } | { delivery: "queued"; queuedMessageId: string } | { delivery: "held"; why: string };
 
 export interface Ports {
   now(): number;
@@ -841,6 +842,7 @@ export class Engine {
   private retiredPrTried = new Map<string, number>();
   private packLines: Record<string, PackLine> | null = null;
   readonly batch: BatchInbox;
+  readonly complaints: Complaints;
   private inflight = new Set<string>();
   /** Threads a move is taking over: no flush delivers to them until it commits or gives up. */
   private fenced = new Set<string>();
@@ -859,6 +861,7 @@ export class Engine {
     this._settings = { ...DEFAULT_SETTINGS, ...settings };
     this.usePackLines(this.pack?.lines ?? null);
     migrate(db);
+    this.complaints = new Complaints(db, () => this.now(), (message) => this.ports.log(message));
     this.batch = new BatchInbox(
       db,
       () => this.now(),
@@ -867,6 +870,7 @@ export class Engine {
         return it ? this.renderInDigest(it) : null;
       },
       (refs, at) => this.markTriageDelivered(refs, at),
+      this.complaints,
     );
     if (this.settings.batchInbox) this.batch.sync();
     // the Pokémon families: it must never stop the plugin from starting (its transaction rolls back on a failure). A
@@ -8118,6 +8122,16 @@ export class Engine {
       a,
       opts,
     );
+  }
+
+  readInbox(a: Agent): string {
+    if (this.settings.batchInbox) return JSON.stringify(this.batch.readDigest(a));
+    const { text } = this.inbox(a);
+    const pending = this.complaints.unreadOutcomes(a, 17);
+    const outcomes = pending.slice(0, 16);
+    const result = text + complaintOutcomeText(outcomes, pending.length > outcomes.length);
+    this.complaints.markOutcomesRead(a, outcomes);
+    return result;
   }
 
   needsYou(): { cards: Decision[]; deferred: Decision[]; triaging: Decision[]; held: Decision[] } {

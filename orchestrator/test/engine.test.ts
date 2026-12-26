@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { Engine, type DeliverResult } from "../core/engine.ts";
 import type { Decision, Item } from "../core/model.ts";
 
-function setup(opts: { hold?: Set<string> } = {}) {
+function setup(opts: { hold?: Set<string>; batchInbox?: boolean } = {}) {
   let clock = Date.parse("2026-11-13T10:00:00Z");
   const sent: { threadId: string; text: string; item: Item }[] = [];
   const logs: string[] = [];
@@ -21,7 +21,7 @@ function setup(opts: { hold?: Set<string> } = {}) {
     mirror: (d) => mirrored.set(d.id, structuredClone(d)),
     changed: () => {},
     log: (message) => logs.push(message),
-  }, { batchInbox: false });
+  }, { batchInbox: opts.batchInbox ?? false, inboxDebounceMs: 0, inboxGapMs: 0 });
   const cos = e.register("T-cos", "cos", null);
   const steward = e.register("T-st", "steward", null);
   const leadA = e.register("T-la", "lead", "alpha");
@@ -31,6 +31,61 @@ function setup(opts: { hold?: Set<string> } = {}) {
 }
 
 const three = [{ label: "Ship it" }, { label: "Wait" }, { label: "Drop it" }];
+
+test("complaint filings are private and rate limited, and settlements ride a normal wake once", async () => {
+  const hold = new Set<string>();
+  const s = setup({ batchInbox: true, hold });
+  s.e.setStatus(s.worker.threadId, "idle");
+  const complaints = s.e.complaints;
+  const input = { kind: "flaky_test", what: "Retries swallowed time", where: { type: "test", ref: "engine" }, minutes_lost: 12, times: 2 } as const;
+  assert.throws(() => complaints.act(s.worker, { ...input, what: "password=example-credential" }), /secret/);
+  assert.throws(() => complaints.act(s.worker, { ...input, idea: "Bearer example-credential" }), /secret/);
+  const ids = Array.from({ length: 10 }, () => complaints.act(s.worker, input));
+  assert.equal(new Set(ids).size, 10);
+  assert.throws(() => complaints.act(s.worker, input), /10 complaints per UTC day/);
+  const secondFiler = complaints.act(s.leadA, { ...input, times: 1 });
+  const group = { action: "group" as const, group: "engine-flake", ids: [...ids, secondFiler] };
+  const settle = { action: "settle", group: group.group, outcome: "fixed", owner: "lead:alpha", note: "Removed the shared clock." } as const;
+  assert.throws(() => complaints.act(s.worker, { action: "list" }), /only CoS and/);
+  assert.throws(() => complaints.act(s.worker, settle), /only CoS and/);
+  assert.doesNotMatch(complaints.act(s.worker, { mine: true }), new RegExp(secondFiler));
+  assert.throws(() => complaints.act(s.cos, { ...group, ids: [ids[0]!, "complaint-999"] }), /existing open complaints/);
+  assert.match(complaints.act(s.cos, { action: "list" }), /"group":null/);
+  assert.doesNotMatch(complaints.act(s.cos, { action: "list" }), /engine-flake/);
+  complaints.act(s.cos, group);
+  const listed = JSON.parse(complaints.act(s.cos, { action: "list" }));
+  assert.deepEqual(listed.groups.map(({ group, minutes_lost, times, newest }: Record<string, unknown>) =>
+    ({ group, minutes_lost, times, newest })), [
+    { group: group.group, minutes_lost: 132, times: 21, newest: new Date(s.now()).toISOString() },
+  ]);
+  complaints.act(s.cos, settle);
+  await s.e.flush();
+  assert.equal(s.sent.length, 0);
+  assert.equal(s.e.batch.wakes().length, 0);
+  assert.match(complaints.act(s.leadA, { mine: true }), /Removed the shared clock/);
+  assert.doesNotMatch(s.e.readInbox(s.leadA), /Removed the shared clock/);
+
+  s.e.send(s.leadA, s.worker.address, "First normal wake", null, null, { severity: "ACTION" });
+  hold.add(s.worker.threadId);
+  await s.e.flush();
+  assert.equal(s.sent.length, 0);
+  hold.delete(s.worker.threadId);
+  await s.e.flush();
+  assert.match(s.sent[0]!.text, /Removed the shared clock/);
+  assert.equal(s.sent[0]!.text.match(/Removed the shared clock/g)?.length, 1);
+  assert.doesNotMatch(s.e.readInbox(s.worker), /Removed the shared clock/);
+  const page = s.e.batch.read(s.worker);
+  s.e.batch.ack(s.worker, page.cursor!);
+  complaints.act(s.cos, settle);
+  s.e.send(s.leadA, s.worker.address, "Second normal wake", null, null, { severity: "ACTION" });
+  await s.e.flush();
+  assert.doesNotMatch(s.sent[1]!.text, /Removed the shared clock/);
+  assert.match(s.logs.join("\n"), /complaints refused reason=daily_limit actor="T-w1"/);
+  assert.match(s.logs.join("\n"), /complaints refused reason=unauthorized actor="T-w1"/);
+  assert.doesNotMatch(s.logs.join("\n"), /example-credential|Retries swallowed|Removed the shared clock/);
+  s.advance(86_400_000);
+  assert.match(complaints.act(s.worker, input), /^complaint-/);
+});
 
 test("a thread's question goes to its lead, never straight to the CoS or the owner", async () => {
   const s = setup();

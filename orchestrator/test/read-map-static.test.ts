@@ -14,6 +14,10 @@ import { withinKinds } from "./fixtures/derived-sql.ts";
 const ROOT = join(import.meta.dirname, "..");
 const FILES = ["server.ts", "personas.ts", "blocks.ts", "board-since.ts", ...readdirSync(join(ROOT, "core")).filter((f) => f.endsWith(".ts")).map((f) => `core/${f}`)];
 const SQL_TABLE = /\b(?:FROM|JOIN)\s+([a-z_][a-z0-9_]*)/gi;
+const FIELDS: Record<string, string> = {
+  batch: "core/batch-inbox.ts:BatchInbox",
+  complaints: "core/complaints.ts:Complaints",
+};
 
 /** Declared, though no path from the read's handler reaches a SELECT of it: each with why. */
 const DECLARED_UNREACHED: Partial<Record<ChangeRead, Record<string, string>>> = {
@@ -51,8 +55,6 @@ function index() {
         }
   const fns = new Map<string, Fn>();
   const byName = new Map<string, string[]>();
-  // `this.<field>.<method>` in the engine: the fields that read the database, by their class
-  const FIELDS: Record<string, string> = { batch: "core/batch-inbox.ts:BatchInbox" };
   const add = (key: string, node: ts.Node, file: string, inEngine: boolean, cls: string | null = null) => {
     const fn: Fn = { file, tables: new Set(), sqls: new Set(), calls: new Set() };
     const sql = (text: string) => {
@@ -172,7 +174,7 @@ test("the engine's fields that call into other classes are all followed", () => 
   // a field the walk doesn't follow hides its SQL from both tests above (the batched inbox was one)
   const src = readFileSync(join(ROOT, "core/engine.ts"), "utf8");
   const fields = new Set([...src.matchAll(/this\.([a-zA-Z]+)\.[a-zA-Z]+\(/g)].map((m) => m[1]!));
-  for (const f of ["db", "ports", "notFoundAt", "inflight", "fenced", "prReadsInFlight", "retiredPrTried", "sizeReads", "sizeQueue", "batch"]) fields.delete(f); // the database, the server, in-memory collections, and batch (followed)
+  for (const f of ["db", "ports", "notFoundAt", "inflight", "fenced", "prReadsInFlight", "retiredPrTried", "sizeReads", "sizeQueue", ...Object.keys(FIELDS)]) fields.delete(f);
   assert.deepEqual([...fields], [], "follow each in FIELDS, or say here why it reads no table");
   assert.ok(!/^\s+#[a-z]\w*\(/m.test(src), "a #private method: the walk skips those");
 });
