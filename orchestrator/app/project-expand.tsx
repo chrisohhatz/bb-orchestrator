@@ -1,6 +1,7 @@
 import { memo, useCallback, useMemo, useRef } from "react";
 import { useBbNavigate } from "@get-bb/plugin-sdk/app";
 import { useDetailQuery } from "./detail-query.ts";
+import { STATE_STYLE, type PoolSlots } from "../factory/app.tsx";
 import { CircleAlert, GitMerge, Hand, MessageSquare, PackageCheck, Terminal } from "lucide-react";
 import { rpcContract, type Agents, type Board, type BoardAttachments, type BoardTask, type Deliverables, type NeedsYou, type Projects, type Roster, type StaleReplyWait, type SummaryWait } from "../contract.ts";
 import { deriveWorkstreams, type Workstream } from "../core/workstreams.ts";
@@ -620,6 +621,7 @@ export function formatNeedsYouMetrics(items: readonly OwnerItem[], blockerCount:
 }
 
 export interface ProjectExpandProps {
+  poolSlots?: PoolSlots;
   project: Projects[number];
   items: readonly OwnerItem[];
   lanes?: readonly Lane[];
@@ -645,6 +647,35 @@ export interface ProjectExpandProps {
   onTalk?: (slug: string) => void;
   onInspectItem?: (itemId: string) => void;
   after?: () => void;
+}
+
+
+function PoolSlotsForProject({ project, slots, now }: { project: string; slots: PoolSlots; now: number }) {
+  const mine = slots.filter((s) => s.project === project);
+  if (!mine.length) return <p className="m-0 text-xs text-muted-foreground">no pool slots</p>;
+  const cpu = mine.reduce((sum, s) => sum + (s.procCpuPct ?? 0), 0);
+  const rssKb = mine.reduce((sum, s) => sum + (s.procRssKb ?? 0), 0);
+  const gb = Math.round((rssKb / 1048576) * 10) / 10;
+  const detail = (s: PoolSlots[number]) => [
+    `slot ${s.slot} · ${s.state}`,
+    s.holder ? `holder ${s.holder}` : "no holder",
+    s.branch ? `branch ${s.branch}` : "no branch",
+    s.activityAt ? `activity ${new Date(s.activityAt).toLocaleString("en-US", { timeZone: "America/New_York", month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" })} ET` : "no activity recorded",
+    !s.checkout ? "no checkout" : s.sizeBytes !== null ? `size ${Math.round(s.sizeBytes / 1073741824 * 10) / 10} GB` : "size pending",
+    s.procCount > 0 ? `CPU ${s.procCpuPct ?? 0}% · RSS ${Math.round((s.procRssKb ?? 0) / 1048576 * 10) / 10} GB · ${s.procCount} processes` : "idle (no processes)",
+    s.topProcesses.length ? `top: ${s.topProcesses.map((proc) => `${proc.name} ${proc.cpuPct}%`).join(", ")}` : "",
+    s.reason ? `quarantined: ${s.reason}` : "",
+  ].filter(Boolean).join("\n");
+  return (
+    <div>
+      <p className="m-0 pb-1.5 text-xs text-muted-foreground">{mine.length} slots · {Math.round(cpu * 10) / 10}% CPU · {gb} GB</p>
+      <div className="flex flex-wrap gap-1.5">
+        {mine.map((s) => (
+          <span key={s.slot} title={detail(s)} aria-label={detail(s)} className={`inline-flex size-7 items-center justify-center rounded-sm font-mono text-[11px] ${STATE_STYLE[s.state] ?? ""} ${s.large ? "ring-2 ring-foreground" : ""}`}>{s.slot}</span>
+        ))}
+      </div>
+    </div>
+  );
 }
 
 // Own arming root isolated to the asks list so arming ticks and sibling folds never re-render ProjectExpandBody.
@@ -694,6 +725,7 @@ const InlineAsks = memo(function InlineAsks({
 
 /** Compact, opinionated inline expanded card body: Now -> Needs -> Thread Flow -> Waits -> PRs -> Deliverable -> Talk. */
 export const ProjectExpandBody = memo(function ProjectExpandBody({
+  poolSlots,
   project,
   items,
   lanes,
@@ -1063,6 +1095,16 @@ export const ProjectExpandBody = memo(function ProjectExpandBody({
           </div>
         ) : null}
       </section>
+
+
+      {poolSlots ? (
+        <section className="pe-sec" data-expand-section="pool" aria-label="Pool slots">
+          <div className="pe-head">
+            <span className="pe-head-left"><span>Pool slots</span></span>
+          </div>
+          <PoolSlotsForProject project={project.slug} slots={poolSlots} now={now} />
+        </section>
+      ) : null}
 
       {boardLoading && workstreams.length === 0 ? (
         <section className="pe-sec" data-expand-section="workstreams">
