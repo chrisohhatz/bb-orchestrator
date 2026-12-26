@@ -3,6 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { addColumn, isOpen, tx, type Db } from "./db.ts";
 import { EngineError, type Agent, type Item } from "./model.ts";
 import type { DeliverResult } from "./engine.ts";
+import { redactSecrets } from "./secret-text.ts";
 import { UNTRUSTED_LABEL } from "./integration.ts";
 import { classifyWakeItem, ensureWakeRuleTables, loadWakeRules, lowWakeKinds, resolveWakeTier, type UrgencyTier, type WakeRulesState } from "./wake-rules.ts";
 
@@ -105,18 +106,9 @@ export const decisionNudgeText = (cards: { ref: string; sender: string }[]) =>
   `[orchestrator] ${cards.length} new ${cards.length === 1 ? "decision" : "decisions"} waiting (${cards.map((c) => `${c.ref} from ${c.sender}`).join(", ")}): call orch_inbox now.`;
 export const NUDGE_RE = /^\[orchestrator\] \d+ (?:actionable items?|new decisions?) waiting \(.*\): call orch_inbox now\.$/;
 
-const SECRET_PATTERNS: readonly [RegExp, string][] = [
-  [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, "[redacted]"],
-  [/\b(Bearer|Basic)\s+\S+/gi, "$1 [redacted]"],
-  [/([?&](?:key|api_key|apikey|access_token|token|secret)=)[^&#\s"'<>]+/gi, "$1[redacted]"],
-  [/((?:authorization|x-api-key|x-goog-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|token|secret)["']?\s*[:=]\s*["']?)[^\s"',;}]+/gi, "$1[redacted]"],
-  [/\b(?:ya29\.[\w.-]+|AIza[\w-]{35}|gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]+)\b/g, "[redacted]"],
-];
-
 function wakeFailureMessage(e: unknown): string {
   const raw = e instanceof Error ? e.message || e.name : String(e);
-  let msg = raw.replace(/\[orchestrator\] Inbox wake[\s\S]*/i, "[body omitted]");
-  for (const [re, to] of SECRET_PATTERNS) msg = msg.replace(re, to);
+  let msg = redactSecrets(raw.replace(/\[orchestrator\] Inbox wake[\s\S]*/i, "[body omitted]"));
   msg = msg.replace(/\s+/g, " ").trim();
   if (!msg) return "unknown error";
   return msg.length > 200 ? `${msg.slice(0, 199)}…` : msg;

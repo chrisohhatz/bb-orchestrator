@@ -21,6 +21,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { extname, isAbsolute, sep } from "node:path";
 import { type Db, isOpen, migrate, prepareHinted, tx } from "./db.ts";
+import { Complaints } from "./complaints.ts";
 import type { MonTheme } from "../digimon.ts";
 import { MON_POOLS, baseOf, builtInMon, familyThreads, formAt, levelFor, monByName, pickMon, pickPackThread, pickType, setPackLines, shownStage, specialtyLines, themedFormAt, typeFamily, type Mon, type MonType, type PackLine } from "../mons.ts";
 import { agentPersona, assignPersonas, type AgentPersona, type Persona, type PersonaPack } from "../personas.ts";
@@ -114,6 +115,7 @@ const WHEN_WORDS: Record<WaitWhen, string> = { approved: "approved", green: "gre
 const HANDOFF_GAP_MS = 1000;
 const ROLE_TOOLS_NOTICE = "role-tools:";
 const roleToolsPrefix = (threadId: string) => `${ROLE_TOOLS_NOTICE}${threadId}:`;
+const complaintNoticePrefix = (threadId: string) => `complaint-outcome:${encodeURIComponent(threadId)}:`;
 /** How long a pasted sign-in code stays on disk at most. */
 export const SECRET_TTL_MS = 30 * 60_000;
 import {
@@ -841,6 +843,7 @@ export class Engine {
   private retiredPrTried = new Map<string, number>();
   private packLines: Record<string, PackLine> | null = null;
   readonly batch: BatchInbox;
+  readonly complaints: Complaints;
   private inflight = new Set<string>();
   /** Threads a move is taking over: no flush delivers to them until it commits or gives up. */
   private fenced = new Set<string>();
@@ -868,6 +871,22 @@ export class Engine {
       },
       (refs, at) => this.markTriageDelivered(refs, at),
     );
+    this.complaints = new Complaints(db, {
+      now: () => this.now(),
+      audit: (message) => this.ports.log(message),
+      notify: ({ threadId, address, key, body }) => {
+        const recipient = this.agentByThread(threadId);
+        if (recipient?.address !== address || ["archived", "stopped"].includes(recipient.status)) return;
+        this.put({ recipient: address, sender: "orchestrator", kind: "notice", ref: null, body,
+          key: complaintNoticePrefix(threadId) + key, needsAck: false, policy: { severity: "INFO" } });
+      },
+      readNotices: (agent) => {
+        for (const { id } of this.threadNoticeIds(agent, complaintNoticePrefix(agent.threadId))) {
+          this.closeItems("id = ?", [id], null, null);
+          this.batch.readOne(id);
+        }
+      },
+    });
     if (this.settings.batchInbox) this.batch.sync();
     // the Pokémon families: it must never stop the plugin from starting (its transaction rolls back on a failure). A
     // pack that failed its checks moves nothing: a typo in it is not its removal.
@@ -1430,7 +1449,7 @@ export class Engine {
       if (a) {
         this.recordRetirement(a, at, kind);
         this.batch.handoff(a.address);
-        this.dropRoleToolsNotices(a);
+        this.dropThreadNotices(a);
         if (kind === "explicit" && a.role === "thread") this.closeRetiredMail(a.threadId);
       }
       if (kind !== null) this.deadLetterOrphans();
@@ -5440,12 +5459,15 @@ export class Engine {
     });
   }
 
-  /** A role-tools notice is about one thread's process: whoever holds the address next started with the new tools. */
-  private dropRoleToolsNotices(a: Agent): void {
-    const prefix = roleToolsPrefix(a.threadId);
-    const ids = this.db
-      .prepare(`SELECT id FROM items WHERE recipient = ? AND kind = 'notice' AND sender = 'orchestrator' AND substr(send_key, 1, ?) = ?`)
+  private threadNoticeIds(a: Agent, prefix: string): { id: string }[] {
+    return this.db
+      .prepare(`SELECT id FROM items WHERE recipient = ? AND kind = 'notice' AND sender = 'orchestrator'
+        AND state != 'closed' AND substr(send_key, 1, ?) = ?`)
       .all(a.address, prefix.length, prefix) as { id: string }[];
+  }
+
+  private dropThreadNotices(a: Agent): void {
+    const ids = [...this.threadNoticeIds(a, roleToolsPrefix(a.threadId)), ...this.threadNoticeIds(a, complaintNoticePrefix(a.threadId))];
     for (const { id } of ids) {
       this.closeItems(`id = ?`, [id], "superseded", "its thread no longer holds the address");
       this.batch.dropped(id);
@@ -6012,7 +6034,7 @@ export class Engine {
       const waits = this.projectWaits(slug);
       for (const w of waits) this.db.prepare(`UPDATE waits SET closed_at = ?, outcome = 'dropped' WHERE id = ?`).run(this.now(), w.id);
       for (const a of agents) {
-        this.dropRoleToolsNotices(a);
+        this.dropThreadNotices(a);
         this.recordRetirement(a, this.now(), "explicit");
         if (a.role === "thread") this.closeRetiredMail(a.threadId);
         this.closeItems(`recipient = ? AND kind <> 'owner.message'`, [a.address], "superseded", note);

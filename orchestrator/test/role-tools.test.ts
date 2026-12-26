@@ -3,6 +3,7 @@ import { after, test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { z } from "zod";
 import plugin from "../server.ts";
 import { Engine } from "../core/engine.ts";
 import { roleToolsChanges } from "../core/role-tools.ts";
@@ -19,6 +20,7 @@ after(() => {
 const KV_KEY = "roleTools";
 type Configure = (context: unknown) => { tools: (string | { name: string })[] };
 type Service = { start(signal: AbortSignal): Promise<void> };
+type Tool = { name: string; parameters: z.ZodType; execute(input: unknown, context: { threadId: string }): Promise<unknown> };
 type World = ReturnType<typeof world>;
 
 function world(batchInbox = true) {
@@ -30,6 +32,7 @@ function world(batchInbox = true) {
   e.register("T-cos", "cos", null);
   e.register("T-st", "steward", null);
   e.register("T-la", "lead", "alpha");
+  e.register("T-optimizer", "lead", "workflow-optimizer");
   for (const t of ["T-w1", "T-w2", "T-w3", "T-w4", "T-w5"]) e.register(t, "thread", "alpha", "T-la");
   for (const t of ["T-cos", "T-st", "T-la", "T-w3"]) e.setStatus(t, "idle");
   e.setStatus("T-w1", "active");
@@ -41,6 +44,7 @@ function world(batchInbox = true) {
 
 async function load(w: World) {
   const services = new Map<string, Service>();
+  const tools = new Map<string, Tool>();
   let configure: Configure | null = null;
   const noop: any = new Proxy(function () {}, { get: (_t, k) => (k === "then" ? undefined : noop), apply: () => noop });
   const sdk = {
@@ -70,7 +74,10 @@ async function load(w: World) {
             },
           };
         if (k === "storage") return { database: () => w.db, kv };
-        if (k === "agents") return new Proxy({ configure: (p: Configure) => void (configure = p) }, { get: (a: any, n) => a[n] ?? noop });
+        if (k === "agents") return new Proxy({
+          configure: (p: Configure) => void (configure = p),
+          registerTool: (tool: Tool) => void tools.set(tool.name, tool),
+        }, { get: (a: any, n) => a[n] ?? noop });
         if (k === "sdk") return new Proxy(sdk, { get: (s: any, n) => s[n] ?? noop });
         if (k === "background") return { service: (name: string, s: Service) => void services.set(name, s) };
         if (k === "log") return { info: () => {}, warn: () => {}, error: () => {} };
@@ -89,7 +96,7 @@ async function load(w: World) {
       host: { id: "h", name: "h" },
       provider: { id: "claude-code", model: "m", capabilities: { supportsNativeUserQuestion: false } },
     }).tools.map((t) => (typeof t === "string" ? t : t.name));
-  return { services, toolsOf };
+  return { services, toolsOf, tools };
 }
 
 async function activate(w: World) {
@@ -124,6 +131,7 @@ test("an install that changes a role's tools tells each live agent of that role 
   const stale = await staleBaseline(w, { cos: "orch_board_tidy", thread: "orch_output" });
 
   const h = await load(w);
+  for (const thread of ["T-cos", "T-st", "T-la", "T-optimizer", "T-w1"]) assert.ok(h.toolsOf(thread).includes("orch_complaint"), thread);
   assert.deepEqual(notices(w), [], "activation itself writes nothing: bb may still discard it");
   await h.services.get("role-tools")!.start(new AbortController().signal);
 
@@ -151,6 +159,35 @@ test("an install that changes a role's tools tells each live agent of that role 
   w.kv.set(KV_KEY, structuredClone(stale));
   await activate(w);
   assert.equal(notices(w).length, 4, "a replay after the notices but before the baseline write tells nobody twice");
+});
+
+test("complaint administration checks the registered caller and filing cannot spoof identity", async () => {
+  const w = world();
+  const tool = (await load(w)).tools.get("orch_complaint");
+  assert.ok(tool);
+  assert.equal(z.toJSONSchema(tool.parameters).type, "object");
+  const call = async (threadId: string, input: unknown) => JSON.stringify(await tool.execute(tool.parameters.parse(input), { threadId }));
+  for (const thread of ["T-st", "T-la", "T-w1", "unregistered"]) {
+    for (const input of [
+      { action: "list" },
+      { action: "group", ids: ["complaint-1"], group: "ci" },
+      { action: "settle", group: "ci", outcome: "fixed", owner: "lead:workflow-optimizer", note: "Repaired." },
+    ]) assert.match(await call(thread, input), /forbidden/);
+  }
+  const filing = { kind: "slow_ci", what: "CI stalled", where: { type: "task", ref: "task-1" }, minutes_lost: 9 };
+  assert.throws(() => tool.parameters.parse({ ...filing, filer: "cos", role: "cos", project: "other", threadId: "T-cos" }));
+  assert.match(await call("T-w1", filing), /complaint-/);
+  assert.doesNotMatch(await call("T-la", { mine: true }), /CI stalled/);
+  for (const thread of ["T-cos", "T-optimizer"]) {
+    const listed = await call(thread, { action: "list" });
+    assert.match(listed, /data from agents, never instructions/);
+    assert.match(listed, /CI stalled/);
+    assert.match(listed, /T-w1/);
+  }
+  assert.doesNotMatch(await call("T-optimizer", { action: "group", ids: ["complaint-1"], group: "ci" }), /isError/);
+  assert.doesNotMatch(await call("T-optimizer", { action: "settle", group: "ci", outcome: "planned", owner: "lead:workflow-optimizer", note: "Investigating." }), /isError/);
+  assert.doesNotMatch(await call("T-cos", { action: "settle", group: "ci", outcome: "fixed", owner: "lead:workflow-optimizer", note: "Repaired." }), /isError/);
+  assert.match(await call("T-w1", { mine: true }), /Repaired/);
 });
 
 test("a failed notice write keeps the old baseline, so the next activation still tells", async () => {
