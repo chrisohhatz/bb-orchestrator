@@ -4,7 +4,6 @@ import { addColumn, isOpen, tx, type Db } from "./db.ts";
 import { EngineError, type Agent, type Item } from "./model.ts";
 import type { DeliverResult } from "./engine.ts";
 import { redactSecrets } from "./secret-text.ts";
-import { complaintOutcomeText, type ComplaintOutcome, type Complaints } from "./complaints.ts";
 import { UNTRUSTED_LABEL } from "./integration.ts";
 import { classifyWakeItem, ensureWakeRuleTables, loadWakeRules, lowWakeKinds, resolveWakeTier, type UrgencyTier, type WakeRulesState } from "./wake-rules.ts";
 
@@ -72,7 +71,6 @@ export interface WakeMeta {
   items: number;
   visibleText: string;
   ownerItemIds: string[];
-  hasComplaintOutcomes?: boolean;
 }
 
 export const queuedWakeLabel = (items: number): string =>
@@ -80,7 +78,6 @@ export const queuedWakeLabel = (items: number): string =>
 
 export const inboxToolResult = (text: string) => ({ content: [{ type: "text" as const, text }] });
 export const inboxResponseBytes = (text: string) => Buffer.byteLength(JSON.stringify(inboxToolResult(text)));
-const inboxPageBytes = (page: InboxPage) => inboxResponseBytes(JSON.stringify(page));
 
 const ACTIONABLE_SINCE = `MAX(COALESCE(e.arrived_at,i.created_at), COALESCE(e.due_at,0))`;
 const token = () => randomBytes(16).toString("hex");
@@ -128,19 +125,16 @@ export class BatchInbox {
   /** An item's text as its recipient reads it (the engine's render): its own ack/reply line and any label. */
   private render: (itemId: string) => string | null;
   private onCosDecisionsDelivered: (refs: string[], at: number) => void;
-  private complaints?: Complaints;
   constructor(
     db: Db,
     now: () => number,
     render: (itemId: string) => string | null = () => null,
     onCosDecisionsDelivered: (refs: string[], at: number) => void = () => {},
-    complaints?: Complaints,
   ) {
     this.db = db;
     this.now = now;
     this.render = render;
     this.onCosDecisionsDelivered = onCosDecisionsDelivered;
-    this.complaints = complaints;
     ensureWakeRuleTables(db);
     // Named, idempotent schema, outside the numbered migrations.
     db.exec(`CREATE TABLE IF NOT EXISTS inbox_entries (
@@ -537,29 +531,11 @@ export class BatchInbox {
     return `\n[${latest}] copy from ${conv}: ${ids.length} ${ids.length === 1 ? "copy" : "copies"}${list}; low — orch_inbox(id="${latest}")`;
   }
 
-  read(a: Agent, cap = INBOX_READ_BUDGET, size = inboxPageBytes): InboxPage {
+  read(a: Agent, cap = INBOX_READ_BUDGET, size = (page: InboxPage) => inboxResponseBytes(JSON.stringify(page))): InboxPage {
     return this.readWithMeta(a, cap, size).page;
   }
 
-  readDigest(a: Agent): InboxPage {
-    const { outcomes, text } = this.outcomesForDigest(a, INBOX_READ_BUDGET);
-    const { page } = this.readWithMeta(a, INBOX_READ_BUDGET, inboxPageBytes, text);
-    this.complaints?.markOutcomesRead(a, outcomes);
-    return page;
-  }
-
-  private outcomesForDigest(a: Agent, cap: number): { outcomes: ComplaintOutcome[]; text: string } {
-    const pending = this.complaints?.unreadOutcomes(a, 17) ?? [];
-    const outcomes = pending.slice(0, 16);
-    let text = complaintOutcomeText(outcomes, pending.length > outcomes.length);
-    while (outcomes.length && inboxResponseBytes(text) > cap / 4) {
-      outcomes.pop();
-      text = complaintOutcomeText(outcomes, true);
-    }
-    return { outcomes, text };
-  }
-
-  private readWithMeta(a: Agent, cap: number, size: (page: InboxPage) => number, outcomeText = ""): { page: InboxPage; meta: WakeMeta } {
+  private readWithMeta(a: Agent, cap = INBOX_READ_BUDGET, size = (page: InboxPage) => inboxResponseBytes(JSON.stringify(page))): { page: InboxPage; meta: WakeMeta } {
     this.sync();
     return tx(this.db, () => {
       const all = this.unread(a.address);
@@ -578,7 +554,7 @@ export class BatchInbox {
           cursor: count ? cursor : null,
           count,
           more,
-          text: summary + lines.join("\n") + (more && count && !stubbed ? `\n\n${more} more unread, not shown here and not covered by this cursor: ack this cursor, then read them with orch_inbox.` : "") + outcomeText,
+          text: summary + lines.join("\n") + (more && count && !stubbed ? `\n\n${more} more unread, not shown here and not covered by this cursor: ack this cursor, then read them with orch_inbox.` : ""),
         };
       };
       let result = page(0, []);
@@ -664,7 +640,6 @@ export class BatchInbox {
         items: result.count + result.more,
         visibleText,
         ownerItemIds: shownIds,
-        ...(outcomeText ? { hasComplaintOutcomes: true } : {}),
       };
       return { page: result, meta };
     });
@@ -1519,7 +1494,6 @@ export class BatchInbox {
         this.inflight.delete(recipient);
         continue;
       }
-      let hasComplaintOutcomes = false;
       try {
         const bare = `[orchestrator] Inbox wake ${w.token}. Actionable unread mail is waiting. Read unread with orch_inbox a page at a time: handle each page, then orch_ack(through=<its cursor>). This wake is not the mail; unread persists until acknowledged.`;
         const answerLine = o.ackForThem?.(a) ?? null;
@@ -1528,10 +1502,8 @@ export class BatchInbox {
           : page.cursor
             ? "handle it, then orch_ack with its cursor; no orch_inbox call needed."
             : "follow the reading instructions below."} ${page.text}`;
-        const { outcomes, text: outcomeText } = this.outcomesForDigest(a, WAKE_DIGEST_CAP);
-        hasComplaintOutcomes = outcomes.length > 0;
-        const { page: d, meta } = this.readWithMeta(a, WAKE_DIGEST_CAP, (page) => inboxResponseBytes(digest(page)), outcomeText);
-        const text = d.count || d.more || outcomes.length ? digest(d) : bare;
+        const { page: d, meta } = this.readWithMeta(a, WAKE_DIGEST_CAP, (page) => inboxResponseBytes(digest(page)));
+        const text = d.count || d.more ? digest(d) : bare;
         const result = await o.deliver(a, text, w.token, bare, meta);
         if (this.closed) return;
         if (result.delivery === "held")
@@ -1541,7 +1513,6 @@ export class BatchInbox {
         else {
           const sentAt = this.now();
           const queuedId = result.delivery === "queued" ? result.queuedMessageId : null;
-          if (result.delivery === "sent" && result.digestShown !== false) this.complaints?.markOutcomesRead(a, outcomes);
           if (answerLine && d.cursor && text !== bare) {
             this.ack(a, d.cursor);
             continue;
@@ -1570,7 +1541,7 @@ export class BatchInbox {
         }
       } catch (e) {
         if (this.closed) return;
-        const msg = hasComplaintOutcomes ? "wake delivery failed while showing complaint outcomes" : wakeFailureMessage(e);
+        const msg = wakeFailureMessage(e);
         this.db.prepare(`UPDATE inbox_wakes SET state='uncertain',note=? WHERE recipient=? AND token=?`).run(msg, recipient, w.token);
         o.log(`inbox wake failed for ${recipient}: ${msg}; unread retained`);
       } finally {

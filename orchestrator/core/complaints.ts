@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { tx, type Db } from "./db.ts";
 import { EngineError, type Agent } from "./model.ts";
@@ -64,11 +65,21 @@ interface ComplaintRow {
   owner: string | null;
   note: string | null;
   settled_at: number | null;
-  outcome_version: number;
-  outcome_read_at: number | null;
 }
 
-export type ComplaintOutcome = Pick<ComplaintRow, "group_name" | "outcome" | "owner" | "note" | "outcome_version">;
+interface ComplaintNotice {
+  threadId: string;
+  address: string;
+  key: string;
+  body: string;
+}
+
+interface ComplaintPorts {
+  now(): number;
+  audit(message: string): void;
+  notify(notice: ComplaintNotice): void;
+  readNotices(agent: Agent): void;
+}
 
 function filingView(row: ComplaintRow) {
   return {
@@ -87,15 +98,42 @@ function filingView(row: ComplaintRow) {
   };
 }
 
+function ensureComplaintTables(db: Db): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS complaints (
+     id INTEGER PRIMARY KEY,
+     filer TEXT NOT NULL,
+     filer_role TEXT NOT NULL,
+     project TEXT,
+     thread_id TEXT NOT NULL,
+     kind TEXT NOT NULL,
+     what TEXT NOT NULL,
+     minutes_lost INTEGER NOT NULL,
+     where_type TEXT NOT NULL,
+     where_ref TEXT NOT NULL,
+     times INTEGER NOT NULL,
+     idea TEXT,
+     filed_at INTEGER NOT NULL,
+     group_name TEXT,
+     grouped_by TEXT,
+     grouped_at INTEGER,
+     outcome TEXT CHECK (outcome IN ('planned', 'fixed', 'wont_fix')),
+     owner TEXT,
+     note TEXT,
+     settled_by TEXT,
+     settled_at INTEGER
+   );
+   CREATE INDEX IF NOT EXISTS complaints_by_filer ON complaints (thread_id, filed_at);
+   CREATE INDEX IF NOT EXISTS complaints_by_group ON complaints (group_name)`);
+}
+
 export class Complaints {
   private db: Db;
-  private now: () => number;
-  private audit: (message: string) => void;
+  private ports: ComplaintPorts;
 
-  constructor(db: Db, now: () => number, audit: (message: string) => void) {
+  constructor(db: Db, ports: ComplaintPorts) {
     this.db = db;
-    this.now = now;
-    this.audit = audit;
+    this.ports = ports;
+    ensureComplaintTables(db);
   }
 
   act(agent: Agent, params: z.infer<typeof complaintParameters>): string {
@@ -117,7 +155,7 @@ export class Complaints {
   }
 
   private record(agent: Agent, event: string) {
-    this.audit(`complaints ${event} actor=${JSON.stringify(agent.threadId)} role=${agent.role}`);
+    this.ports.audit(`complaints ${event} actor=${JSON.stringify(agent.threadId)} role=${agent.role}`);
   }
 
   private refuse(agent: Agent, kind: "forbidden" | "invalid", reason: string, message: string): never {
@@ -131,9 +169,12 @@ export class Complaints {
   }
 
   private file(agent: Agent, input: Filing): string {
-    this.checkText(agent, [input.what, input.idea, input.where.ref]);
+    const what = redactSecrets(input.what);
+    const ref = redactSecrets(input.where.ref);
+    const idea = input.idea === undefined ? undefined : redactSecrets(input.idea);
+    const redacted = what !== input.what || ref !== input.where.ref || idea !== input.idea;
     const id = tx(this.db, () => {
-      const now = this.now();
+      const now = this.ports.now();
       const day = Math.floor(now / UTC_DAY_MS) * UTC_DAY_MS;
       const { total } = this.db.prepare(`SELECT COUNT(*) AS total FROM complaints WHERE thread_id=? AND filed_at>=? AND filed_at<?`)
         .get(agent.threadId, day, day + UTC_DAY_MS) as { total: number };
@@ -141,12 +182,12 @@ export class Complaints {
       const inserted = this.db.prepare(`
         INSERT INTO complaints (filer, filer_role, project, thread_id, kind, what, minutes_lost, where_type, where_ref, times, idea, filed_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
-      `).get(agent.address, agent.role, agent.project, agent.threadId, input.kind, input.what, input.minutes_lost, input.where.type, input.where.ref,
-        input.times ?? 1, input.idea ?? null, now) as { id: number };
+      `).get(agent.address, agent.role, agent.project, agent.threadId, input.kind, what, input.minutes_lost, input.where.type, ref,
+        input.times ?? 1, idea ?? null, now) as { id: number };
       return `complaint-${inserted.id}`;
     });
-    this.record(agent, `filed id=${id}`);
-    return id;
+    this.record(agent, `filed id=${id} redacted=${redacted}`);
+    return redacted ? `${id} (text was redacted)` : id;
   }
 
   private mine(agent: Agent) {
@@ -163,33 +204,54 @@ export class Complaints {
           settled_at: row.settled_at === null ? null : new Date(row.settled_at).toISOString(),
         })),
       });
-      this.db.prepare(`UPDATE complaints SET outcome_read_at=? WHERE thread_id=? AND outcome IS NOT NULL AND outcome_read_at IS NULL`)
-        .run(this.now(), agent.threadId);
+      this.ports.readNotices(agent);
       return result;
     });
   }
 
   private list() {
-    const rows = this.db.prepare(`SELECT * FROM complaints WHERE outcome IS NULL ORDER BY filed_at DESC, id DESC`).all() as ComplaintRow[];
+    const rows = this.db.prepare(`
+      WITH open_complaints AS (
+        SELECT *, COALESCE(group_name, '#' || id) AS bucket FROM complaints WHERE outcome IS NULL
+      ),
+      top_groups AS (
+        SELECT bucket, TOTAL(minutes_lost) AS group_minutes, TOTAL(times) AS group_times, MAX(filed_at) AS newest,
+          COUNT(*) AS group_count, COUNT(*) OVER () AS total_groups, SUM(COUNT(*)) OVER () AS total_complaints
+        FROM open_complaints GROUP BY bucket
+        ORDER BY group_minutes DESC, newest DESC, bucket LIMIT 50
+      ),
+      ranked AS (
+        SELECT c.*, g.*, ROW_NUMBER() OVER (PARTITION BY c.bucket ORDER BY c.filed_at DESC, c.id DESC) AS position
+        FROM open_complaints c JOIN top_groups g USING (bucket)
+      )
+      SELECT * FROM ranked WHERE position <= 5 ORDER BY group_minutes DESC, newest DESC, bucket, position
+    `).all() as (ComplaintRow & {
+      bucket: string; group_minutes: number; group_times: number; newest: number;
+      group_count: number; total_groups: number; total_complaints: number;
+    })[];
     const groups = new Map<string, {
       group: string | null;
       minutes_lost: number;
       times: number;
       newest: string;
+      omitted_complaints: number;
       complaints: ReturnType<typeof filingView>[];
     }>();
     for (const row of rows) {
-      const key = row.group_name ?? `#${row.id}`;
-      let group = groups.get(key);
+      let group = groups.get(row.bucket);
       if (!group) {
-        group = { group: row.group_name, minutes_lost: 0, times: 0, newest: new Date(row.filed_at).toISOString(), complaints: [] };
-        groups.set(key, group);
+        group = { group: row.group_name, minutes_lost: row.group_minutes, times: row.group_times,
+          newest: new Date(row.newest).toISOString(), omitted_complaints: Math.max(0, row.group_count - 5), complaints: [] };
+        groups.set(row.bucket, group);
       }
-      group.minutes_lost += row.minutes_lost;
-      group.times += row.times;
       group.complaints.push(filingView(row));
     }
-    return JSON.stringify({ notice: DATA_NOTICE, groups: [...groups.values()] });
+    return JSON.stringify({
+      notice: DATA_NOTICE,
+      groups: [...groups.values()],
+      omitted_groups: (rows[0]?.total_groups ?? 0) - groups.size,
+      omitted_complaints: (rows[0]?.total_complaints ?? 0) - rows.length,
+    });
   }
 
   private group(agent: Agent, input: Grouping) {
@@ -199,7 +261,7 @@ export class Complaints {
       if (this.db.prepare(`SELECT 1 FROM complaints WHERE group_name=? AND outcome IS NOT NULL LIMIT 1`).get(input.group))
         this.refuse(agent, "invalid", "settled_group", "cannot add complaints to a settled group");
       const update = this.db.prepare(`UPDATE complaints SET group_name=?, grouped_by=?, grouped_at=? WHERE id=? AND outcome IS NULL RETURNING id`);
-      const now = this.now();
+      const now = this.ports.now();
       for (const id of ids) {
         if (!update.get(input.group, agent.threadId, now, id))
           this.refuse(agent, "invalid", "not_open", "only existing open complaints can be grouped");
@@ -215,46 +277,34 @@ export class Complaints {
       const { firstId } = this.db.prepare(`SELECT MIN(id) AS firstId FROM complaints WHERE group_name=?`).get(input.group) as { firstId: number | null };
       if (firstId === null)
         this.refuse(agent, "invalid", "unknown_group", "complaint group does not exist");
-      const { changes } = this.db.prepare(`
+      const changed = this.db.prepare(`
         UPDATE complaints
-        SET outcome=?, owner=?, note=?, settled_by=?, settled_at=?, outcome_version=outcome_version+1, outcome_read_at=NULL
+        SET outcome=?, owner=?, note=?, settled_by=?, settled_at=?
         WHERE group_name=? AND (outcome IS NOT ? OR owner IS NOT ? OR note IS NOT ?)
-      `).run(input.outcome, input.owner, input.note, agent.threadId, this.now(), input.group, input.outcome, input.owner, input.note) as { changes: number };
-      return { firstId, changed: changes };
+        RETURNING id, thread_id, filer
+      `).all(input.outcome, input.owner, input.note, agent.threadId, this.ports.now(), input.group, input.outcome, input.owner, input.note) as
+        Pick<ComplaintRow, "id" | "thread_id" | "filer">[];
+      if (changed.length) this.notifyFilers(input, changed);
+      return { firstId, changed: changed.length };
     });
     this.record(agent, `settled first_id=complaint-${firstId} count=${changed} outcome=${input.outcome}`);
     return changed ? `Settled ${changed} complaints.` : "The group already has this outcome.";
   }
 
-  unreadOutcomes(agent: Agent, limit: number): ComplaintOutcome[] {
-    return this.db.prepare(`
-      SELECT group_name, outcome, owner, note, outcome_version
-      FROM complaints
-      WHERE thread_id=? AND outcome IS NOT NULL AND outcome_read_at IS NULL
-      GROUP BY group_name, outcome, owner, note, outcome_version
-      ORDER BY MIN(settled_at), MIN(id) LIMIT ?
-    `).all(agent.threadId, limit) as ComplaintOutcome[];
+  private notifyFilers(input: Settlement, changed: Pick<ComplaintRow, "id" | "thread_id" | "filer">[]) {
+    const filers = new Map<string, { id: number; address: string; count: number }>();
+    for (const row of changed) {
+      const filer = filers.get(row.thread_id);
+      if (filer) {
+        filer.id = Math.min(filer.id, row.id);
+        filer.count++;
+      } else filers.set(row.thread_id, { id: row.id, address: row.filer, count: 1 });
+    }
+    const settlementId = randomUUID();
+    for (const [threadId, { id, address, count }] of filers) {
+      const complaint = `complaint-${id}`;
+      const data = JSON.stringify({ complaint, count, outcome: input.outcome, owner: input.owner, note: input.note });
+      this.ports.notify({ threadId, address, key: `${complaint}:${settlementId}`, body: `${DATA_NOTICE}\n${data}` });
+    }
   }
-
-  markOutcomesRead(agent: Agent, shown: ComplaintOutcome[]) {
-    if (!shown.length) return;
-    const mark = this.db.prepare(`UPDATE complaints SET outcome_read_at=?
-      WHERE thread_id=? AND group_name=? AND outcome_version=? AND outcome_read_at IS NULL`);
-    tx(this.db, () => {
-      const now = this.now();
-      for (const row of shown) mark.run(now, agent.threadId, row.group_name, row.outcome_version);
-    });
-  }
-}
-
-export function complaintOutcomeText(rows: ComplaintOutcome[], more = false): string {
-  if (!rows.length) return "";
-  const outcomes = rows.map((row) => ({
-    group: row.group_name,
-    outcome: row.outcome,
-    owner: row.owner,
-    note: row.note,
-  }));
-  const remaining = more ? "\nRead more complaint outcomes with orch_complaint(mine=true)." : "";
-  return `\n\nComplaint outcomes. ${DATA_NOTICE}\n${JSON.stringify(outcomes)}${remaining}`;
 }

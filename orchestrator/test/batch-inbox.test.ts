@@ -146,10 +146,6 @@ test("newer mail and replies never supersede or implicitly acknowledge unread", 
 
 test("queued wake cancellation dead-letters only wake; CoS retry leaves all mail unread", async () => {
   const s = setup();
-  const complaints = s.e.complaints;
-  const id = complaints.act(s.lead, { kind: "waiting", what: "Waiting on CI", minutes_lost: 20, where: { type: "other", ref: "CI" } });
-  complaints.act(s.cos, { action: "group", group: "ci-wait", ids: [id] });
-  complaints.act(s.cos, { action: "settle", group: "ci-wait", outcome: "planned", owner: "cos", note: "Investigate runner capacity." });
   s.delivery(async () => ({ delivery: "queued", queuedMessageId: "q-one" }));
   s.e.send(s.cos, s.lead.address, "work", null, null, { severity: "ACTION" });
   await s.e.flush();
@@ -164,8 +160,6 @@ test("queued wake cancellation dead-letters only wake; CoS retry leaves all mail
   s.e.batch.missingQueue("q-one");
   assert.equal(s.e.batch.wakes()[0]!.state, "uncertain");
   assert.equal(s.e.batch.read(s.lead).count, 1);
-  assert.match(s.e.batch.readDigest(s.lead).text, /Investigate runner capacity/);
-  assert.doesNotMatch(s.e.batch.readDigest(s.lead).text, /Investigate runner capacity/);
 });
 
 test("active or held recipient gets no wake until idle/unheld", async () => {

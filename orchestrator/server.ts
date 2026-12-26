@@ -373,7 +373,7 @@ export default async function plugin(bb: BbPluginApi) {
   };
 
   type TextPart = { type: "text"; text: string; mentions: []; visibility?: "agent-only" };
-  async function sendWithImages(req: { threadId: string; mode: "queue-if-active" | "steer-if-active"; senderThreadId?: string }, textParts: TextPart[], images: Pick<DirectImage, "path" | "sourceProject">[], what: string, hasComplaintOutcomes = false) {
+  async function sendWithImages(req: { threadId: string; mode: "queue-if-active" | "steer-if-active"; senderThreadId?: string }, textParts: TextPart[], images: Pick<DirectImage, "path" | "sourceProject">[], what: string) {
     const textOnly = () => bb.sdk.threads.send({ ...req, input: textParts });
     if (!images.length) return textOnly();
     const visible = textParts.filter((p) => p.visibility !== "agent-only");
@@ -381,8 +381,7 @@ export default async function plugin(bb: BbPluginApi) {
     try {
       return await bb.sdk.threads.send({ ...req, input: [...visible, ...images.map(imageInput), ...hidden] });
     } catch (e) {
-      const detail = hasComplaintOutcomes ? "" : ` (${errText(e).slice(0, 200)})`;
-      bb.log.warn(`${what}: bb refused ${images.length} image input(s)${detail}; sent the text with their paths only`);
+      bb.log.warn(`${what}: bb refused ${images.length} image input(s) (${errText(e).slice(0, 200)}); sent the text with their paths only`);
       return textOnly();
     }
   }
@@ -422,31 +421,29 @@ export default async function plugin(bb: BbPluginApi) {
           { type: "text" as const, text: body, mentions: [] as [], visibility: "agent-only" as const },
         ]
       : [{ type: "text" as const, text: body, mentions: [] as [] }];
-    const res = await sendWithImages(req, parts, images, item.id ?? "", item.wake?.hasComplaintOutcomes);
+    const res = await sendWithImages(req, parts, images, item.id ?? "");
     if (res.delivery === "queued") {
-      const needsLabel = (wake || nudge) && !visible && !images.length;
-      const stripOutcomes = wake && item.wake?.hasComplaintOutcomes && item.body && item.body !== body;
-      if ((needsLabel || stripOutcomes) && typeof res.queuedMessage.updatedAt === "number") {
-        const queuedLabel = wake ? queuedWakeLabel(item.wake?.items ?? 0)
+      if ((wake || nudge) && !visible && !images.length && typeof res.queuedMessage.updatedAt === "number") {
+        const queuedLabel = wake
+          ? queuedWakeLabel(item.wake?.items ?? 0)
           : queuedWakeLabel(Number(/^\[orchestrator\] (\d+) (?:actionable |new )/.exec(text)?.[1] ?? 0));
-        const barePart = { type: "text" as const, text: wake ? (item.body || text) : text, mentions: [], visibility: "agent-only" as const };
         try {
           await bb.sdk.threads.queuedMessages?.update?.({
             threadId,
             queuedMessageId: res.queuedMessage.id,
             expectedUpdatedAt: res.queuedMessage.updatedAt,
-            input: needsLabel
-              ? [{ type: "text", text: queuedLabel, mentions: [] }, barePart]
-              : res.queuedMessage.content.map((part) => part.type === "text" && part.visibility === "agent-only" && part.text === body ? barePart : part),
+            input: [
+              { type: "text", text: queuedLabel, mentions: [] },
+              { type: "text", text: wake ? (item.body || text) : text, mentions: [], visibility: "agent-only" },
+            ],
           });
         } catch (e) {
-          const detail = stripOutcomes ? "" : ` (${errText(e).slice(0, 200)})`;
-          bb.log.warn(`${item.id ?? "wake"}: queued wake update failed${detail}`);
+          bb.log.warn(`${item.id ?? "wake"}: queued label update failed (${errText(e).slice(0, 200)})`);
         }
       }
       return { delivery: "queued", queuedMessageId: res.queuedMessage.id };
     }
-    return { delivery: "sent", ...(wake ? { digestShown: body === text } : {}) };
+    return { delivery: "sent" };
   }
 
   let slackWatch: ReturnType<typeof registerSlackWatch> | undefined;
@@ -1124,7 +1121,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (p.retry_wake) engine.batch.retry(p.retry_wake);
         return JSON.stringify(engine.batch.wakes());
       }
-      return engine.readInbox(a);
+      return engine.settings.batchInbox ? JSON.stringify(engine.batch.read(a)) : engine.inbox(a).text;
     }),
   });
 
@@ -1144,7 +1141,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.agents.registerTool({
     name: "orch_complaint",
-    description: "File lost time with kind, what, minutes_lost, where, times (default 1) and optional idea. No secrets, customer content, chat text or people's names. Use mine=true to read your own complaints and mark their outcomes read. Only CoS and the workflow-optimizer lead can use action=list, action=group (ids and a lowercase group slug), and action=settle (group, outcome, owner and one-line note). Complaint outcomes arrive with an existing wake or digest.",
+    description: "File lost time with kind, what, minutes_lost, where, times (default 1) and optional idea. No secrets, customer content, chat text or people's names. Use mine=true to read your own complaints and mark their outcomes read. Only CoS and the workflow-optimizer lead can use action=list, action=group (ids and a lowercase group slug), and action=settle (group, outcome, owner and one-line note). Settlement creates ordinary low-urgency mail. Filing text that matches secret patterns is redacted.",
     presentation: { label: { pending: "Handling complaints", completed: "Handled complaints" } },
     parameters: complaintParameters,
     execute: (p, { threadId }) => {
