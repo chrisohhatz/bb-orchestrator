@@ -22,7 +22,8 @@ function setup(gap = GAP) {
     changed: () => {},
     log: () => {},
   };
-  const e = new Engine(new DatabaseSync(":memory:") as never, ports as never, { owner: "Robin", batchInbox: true, inboxDebounceMs: DEBOUNCE, resendMs: 10 * 60_000, inboxGapMs: gap });
+  const db = new DatabaseSync(":memory:");
+  const e = new Engine(db as never, ports as never, { owner: "Robin", batchInbox: true, inboxDebounceMs: DEBOUNCE, resendMs: 10 * 60_000, inboxGapMs: gap });
   const cos = e.register("T-cos", "cos", null);
   const steward = e.register("T-steward", "steward", null);
   const lead = e.register("T-lead", "lead", "kite");
@@ -42,7 +43,7 @@ function setup(gap = GAP) {
     if (r.cursor) e.batch.ack(a, r.cursor);
     return r;
   };
-  return { e, clock, sent, cos, steward, lead, worker, wakesOf, run, handle };
+  return { e, db, clock, sent, cos, steward, lead, worker, wakesOf, run, handle };
 }
 
 test("a burst of 5 ACTION items in 30 s, soon after a wake, is one wake carrying all five", async () => {
@@ -104,20 +105,41 @@ test("the owner's direct message inside the gap wakes the lead at once", async (
   assert.ok(w[1]!.text.includes(it.id));
 });
 
-test("the owner's answer to a lead's card inside the gap wakes it at once", async () => {
-  const s = setup();
-  const card = s.e.ask(s.lead, { title: "Go?", question: "Go ahead?", options: [{ label: "Yes" }, { label: "No" }] });
-  s.e.triageAskPerson(s.cos, card.id, { question: "Go ahead?", options: [{ label: "Yes" }, { label: "No" }], allowText: true });
-  s.e.send(s.cos, s.lead.address, "earlier work", null, null, { severity: "ACTION" });
-  await s.run(3000);
-  s.handle(s.lead);
-  const n = s.wakesOf(s.lead).length;
-  await s.run(5000);
-  s.e.personAnswer(card.id, s.e.decision(card.id)!.rev, "1", null, "desktop");
-  await s.run(3000);
-  assert.equal(s.wakesOf(s.lead).length, n + 1);
-  assert.match(s.wakesOf(s.lead).at(-1)!.text, /decision\.answer from person/);
-});
+for (const retainedWake of [false, true]) {
+  const name = retainedWake
+    ? "an owner answer and ACTION wake the lead after its turn ends with an older sent wake"
+    : "the owner's answer to a lead's card inside the gap wakes it at once";
+  test(name, async () => {
+    const s = setup();
+    const options = [{ label: "Yes" }, { label: "No" }];
+    const card = s.e.ask(s.lead, { title: "Go?", question: "Go ahead?", options });
+    s.e.triageAskPerson(s.cos, card.id, { question: "Go ahead?", options, allowText: true });
+    const earlier = s.e.send(s.cos, s.lead.address, "earlier work", null, null, { severity: "ACTION" });
+    await s.run(3000);
+    if (retainedWake) {
+      assert.equal(s.e.batch.wakeState(s.lead.address), "sent");
+      s.db.prepare("UPDATE inbox_wakes SET digest_seq=NULL, digest_turn=NULL WHERE recipient=?").run(s.lead.address);
+      s.e.setStatus(s.lead.threadId, "active");
+    } else s.handle(s.lead);
+    const n = s.wakesOf(s.lead).length;
+    await s.run(5000);
+    const fresh = retainedWake ? s.e.send(s.cos, s.lead.address, "new action", null, null, { severity: "ACTION" }) : null;
+    s.e.personAnswer(card.id, s.e.decision(card.id)!.rev, "1", null, "desktop");
+    if (retainedWake) {
+      s.clock.t += GAP;
+      await s.e.flush();
+      assert.equal(s.wakesOf(s.lead).length, n, "no digest wake while the lead is active");
+      s.e.setStatus(s.lead.threadId, "idle");
+    }
+    await s.run(3000);
+    assert.equal(s.wakesOf(s.lead).length, n + 1, "new high mail wakes without waiting for an old wake's retry");
+    assert.match(s.wakesOf(s.lead).at(-1)!.text, /decision\.answer from person/);
+    if (fresh) {
+      assert.ok(s.wakesOf(s.lead).at(-1)!.text.includes(fresh.id));
+      assert.equal(s.e.batch.readAt(earlier.id), null);
+    }
+  });
+}
 
 test("an item whose deadline passes inside the gap wakes the lead at its deadline", async () => {
   const s = setup();

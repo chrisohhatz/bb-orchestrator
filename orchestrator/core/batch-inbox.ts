@@ -1455,6 +1455,8 @@ export class BatchInbox {
         .get(recipient, a.threadId) as { through_seq: number; seen_at: number } | undefined;
       const unseen = rec.maxSeq > (seen?.through_seq ?? 0);
       const answeredWake = unseen && w.through_seq <= (seen?.through_seq ?? 0) && ["sent", "uncertain", "dead"].includes(w.state);
+      const turnEndedAfterWake = w.state === "sent" && w.note !== WAKE_TURN_ERRORS && a.status === "idle"
+        && w.last_at !== null && a.idleAt !== null && a.idleAt > w.last_at && rec.maxHighSeq > (seen?.through_seq ?? 0);
       const retryingReminder = w.reminder_seqs !== null && w.state !== "sent";
       const reminderDue = seen && remindersAllowed && ["sent", "uncertain", "dead"].includes(w.state)
         && (!retryingReminder || w.attempts < 2)
@@ -1478,7 +1480,7 @@ export class BatchInbox {
             .run(nextToken, now, nextSeq, recipient, w.token);
           w = this.db.prepare(`SELECT * FROM inbox_wakes WHERE recipient=?`).get(recipient) as Wake;
         }
-      } else if (answeredWake || reminderDue || (rec.maxHighSeq > w.through_seq && this.canReplaceWake(w, a.threadId))) {
+      } else if (answeredWake || reminderDue || (rec.maxHighSeq > w.through_seq && (turnEndedAfterWake || this.canReplaceWake(w, a.threadId)))) {
         const due = w.last_at === null ? now : Math.max(now, w.last_at + o.debounceMs);
         this.db
           .prepare(`UPDATE inbox_wakes SET state='pending',token=?,attempts=?,due_at=?,queued_id=NULL,through_seq=?,
