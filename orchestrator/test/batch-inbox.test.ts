@@ -86,6 +86,20 @@ test("INFO stays quiet; needs-reply and due independently trigger wakes", async 
   s.clock.t += 2000;
   await s.e.flush();
   assert.equal(s.sent.length, 2);
+
+  s.e.batch.ack(s.lead, s.e.batch.read(s.lead).cursor!);
+  s.e.send(s.cos, s.lead.address, "the only high item", null, null, { severity: "ACTION" });
+  const high = s.e.batch.read(s.lead);
+  s.e.send(s.cos, s.lead.address, "low mail inside its window", null, null, { severity: "INFO" });
+  await s.e.flush();
+  assert.equal(s.e.batch.wakes()[0]?.urgency, "high");
+  s.e.batch.ack(s.lead, high.cursor!);
+  await s.e.flush();
+  assert.ok(!s.e.batch.wakes().some((w) => w.recipient === s.lead.address && w.urgency === "high"));
+  s.clock.t += 2000;
+  await s.e.flush();
+  assert.equal(s.sent.length, 2);
+  assert.equal(s.e.batch.read(s.lead).count, 1);
 });
 
 test("ack-through is snapshot-bound, thread-scoped and retry-safe", () => {
@@ -139,6 +153,9 @@ test("newer mail and replies never supersede or implicitly acknowledge unread", 
   s.clock.t += 11000;
   s.e.tick();
   await s.e.flush();
+  s.clock.t += 11000;
+  s.e.tick();
+  await s.e.flush();
   assert.equal(s.e.batch.read(s.lead).count, 2);
   assert.notEqual(s.e.items().find((i) => i.id === old.id)?.outcome, "superseded");
   assert.equal(s.e.batch.wakes().find((w) => w.recipient === s.lead.address)?.state, "dead");
@@ -170,13 +187,21 @@ test("active or held recipient gets no wake until idle/unheld", async () => {
   s.clock.t += 2000;
   await s.e.flush();
   assert.equal(s.sent.length, 0);
+  assert.equal(s.e.batch.wakes()[0]?.state, "pending");
   s.e.setStatus(s.lead.threadId, "idle");
-  s.e.setHold("demo", true);
   await s.e.flush();
-  assert.equal(s.sent.length, 0);
-  s.e.setHold("demo", false);
+  assert.equal(s.sent.length, 1, "the very first flush after idle sends the pending wake");
+
+  s.e.setHold("demo", true);
+  s.e.batch.ack(s.lead, s.e.batch.read(s.lead).cursor!);
+  s.e.send(s.cos, s.lead.address, "more work", null, null, { severity: "ACTION" });
+  await s.e.flush();
+  s.clock.t += 2000;
   await s.e.flush();
   assert.equal(s.sent.length, 1);
+  s.e.setHold("demo", false);
+  await s.e.flush();
+  assert.equal(s.sent.length, 2);
 });
 
 test("ack while send is in flight does not lose newly arriving mail or leave a stale wake", async () => {

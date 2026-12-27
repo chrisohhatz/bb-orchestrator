@@ -95,6 +95,11 @@ export const REARM_WINDOW_MS = 6 * 3_600_000;
 /** acked_at of a dead letter's entry: out of the unread, but never read. */
 export const DROPPED = -1;
 const RESTARTED = "restarted";
+const WORKTREE_REMOVED = "worktree folder removed";
+const FIRST_WAKE_TURN_ERROR = "first wake turn errored";
+const FIRST_WAKE_TURN_RECOVERED = "first wake turn recovered";
+export const WAKE_TURN_ERRORS = "thread errors when woken";
+const WAKE_TURN_ERROR_MS = 10_000;
 const REARMS_PER_TICK = 2;
 const REARM_PACE_MS = 5_000;
 /** Who the wake gap holds: leads only. */
@@ -740,7 +745,38 @@ export class BatchInbox {
   }
 
   wakes(): Wake[] {
-    return this.db.prepare(`SELECT * FROM inbox_wakes ORDER BY due_at`).all() as Wake[];
+    const { isHighExpr } = this.lowKindSql();
+    const dueHigh = this.db.prepare(`SELECT 1 FROM inbox_entries e
+      WHERE e.recipient=? AND e.acked_at IS NULL
+        AND (e.needs_reply=1 OR e.due_at<=? OR (${isHighExpr} AND (e.due_at IS NULL OR e.severity!='INFO'))) LIMIT 1`);
+    const now = this.now();
+    const wakes = this.db.prepare(`SELECT * FROM inbox_wakes ORDER BY due_at`).all() as Wake[];
+    for (const wake of wakes) {
+      if (wake.state === "pending" && wake.urgency === "high" && !dueHigh.get(wake.recipient, now)) wake.urgency = "low";
+    }
+    return wakes;
+  }
+
+  observeWakeTurn(agent: Agent, status: string): void {
+    if (status === agent.status) return;
+    const recovering = status === "idle" || (status === "active" && agent.status === "error");
+    const failed = status === "error" && agent.status === "active";
+    if (!recovering && !failed) return;
+    const w = this.db.prepare(`SELECT * FROM inbox_wakes WHERE recipient=?`).get(agent.address) as Wake | undefined;
+    if (!w) return;
+    const lastAt = w.last_at;
+    const recentSend = lastAt !== null && this.now() - lastAt <= WAKE_TURN_ERROR_MS && (w.state === "sending" || w.state === "sent");
+    let note = w.note;
+    if (failed && recentSend && agent.activeAt != null && agent.activeAt >= lastAt) {
+      if (w.attempts === 1 && note !== FIRST_WAKE_TURN_RECOVERED) note = FIRST_WAKE_TURN_ERROR;
+      if (w.attempts === 2 && note === FIRST_WAKE_TURN_ERROR) note = WAKE_TURN_ERRORS;
+    } else if (recovering && w.state === "dead" && note === WAKE_TURN_ERRORS && status === "active") {
+      this.db.prepare(`UPDATE inbox_wakes SET recover_on_idle=1 WHERE recipient=?`).run(w.recipient);
+    } else if (recovering && (note === FIRST_WAKE_TURN_ERROR || (status === "idle" && recentSend && w.attempts === 1))
+      && (status === "idle" || !recentSend || w.attempts !== 2)) {
+      note = FIRST_WAKE_TURN_RECOVERED;
+    }
+    if (note !== w.note) this.db.prepare(`UPDATE inbox_wakes SET note=? WHERE recipient=?`).run(note, w.recipient);
   }
   /** One item read without a digest (the CoS answered it with its reply tool). */
   readOne(id: string): void {
@@ -912,30 +948,13 @@ export class BatchInbox {
     return rows.some((r) => !paused?.(r.item_id));
   }
 
-  private cosRewakeAt(debounceMs: number): number | null {
-    if (debounceMs <= 0) return null;
-    const w = this.db
-      .prepare(`SELECT last_at, through_seq FROM inbox_wakes WHERE recipient='cos' AND state IN ('sent','sending') AND attempts<2 AND last_at IS NOT NULL`)
-      .get() as { last_at: number; through_seq: number } | undefined;
-    if (!w) return null;
-    const hasNewer = this.db
-      .prepare(
-        `SELECT 1 FROM inbox_entries e JOIN items i ON i.id=e.item_id
-         WHERE e.recipient='cos' AND e.acked_at IS NULL AND e.seq>? AND i.kind='decision.new' AND i.state!='closed' LIMIT 1`,
-      )
-      .get(w.through_seq);
-    return hasNewer ? w.last_at + debounceMs : null;
-  }
-
   /**
    * When the wake timer must next run a flush: the earliest pending wake still to come due, the earliest unread
    * deadline still to come, or the earliest unread low-urgency batch window expiry.
    */
-  nextDue(now: number, paused?: (itemId: string) => boolean, steerAt?: (recipient: string) => number | null, steerCheckedAt = now, lowWindowMsOverride?: number, debounceMs = 0): number | null {
+  nextDue(now: number, paused?: (itemId: string) => boolean, steerAt?: (recipient: string) => number | null, steerCheckedAt = now, lowWindowMsOverride?: number): number | null {
     const wake = this.db.prepare(`SELECT MIN(due_at) AS at FROM inbox_wakes WHERE state='pending' AND due_at>?`).get(now) as { at: number | null };
     let next = wake.at;
-    const rewakeAt = this.cosRewakeAt(debounceMs);
-    if (rewakeAt !== null && rewakeAt > now && (next === null || rewakeAt < next)) next = rewakeAt;
     // A threshold crossed since the last flush looked (after its passes, before this) gets one catch-up flush.
     if (steerAt) {
       const steerRecipients = new Set<string>(
@@ -987,10 +1006,8 @@ export class BatchInbox {
    * Whether something came due in (since, now], while a flush waited on a delivery: an unread, unpaused deadline,
    * a pending wake, or an unread low-urgency batch window.
    */
-  cameDue(since: number, now: number, paused?: (itemId: string) => boolean, steerAt?: (recipient: string) => number | null, lowWindowMsOverride?: number, debounceMs = 0): boolean {
+  cameDue(since: number, now: number, paused?: (itemId: string) => boolean, steerAt?: (recipient: string) => number | null, lowWindowMsOverride?: number): boolean {
     if (this.db.prepare(`SELECT 1 FROM inbox_wakes WHERE state='pending' AND due_at>? AND due_at<=? LIMIT 1`).get(since, now)) return true;
-    const rewakeAt = this.cosRewakeAt(debounceMs);
-    if (rewakeAt !== null && rewakeAt > since && rewakeAt <= now) return true;
     if (steerAt) {
       const steerRecipients = new Set<string>(
         (this.db.prepare(`SELECT recipient FROM inbox_wakes WHERE nudged_at IS NULL AND urgency='high'`).all() as { recipient: string }[]).map((r) => r.recipient),
@@ -1282,7 +1299,7 @@ export class BatchInbox {
       item_state: string;
       ext: number;
     }[];
-    const perRecipient = new Map<string, { hasHighDue: boolean; oldestLowDue: number | null; maxSeq: number; maxCosDecisionSeq: number | null }>();
+    const perRecipient = new Map<string, { maxHighSeq: number; oldestLowDue: number | null; maxSeq: number; maxCosDecisionSeq: number | null }>();
     for (const r of rows) {
       if (r.ext && o.paused?.(r.item_id)) continue;
       const tier = this.tierOf(r.wake_kind, rules);
@@ -1291,11 +1308,11 @@ export class BatchInbox {
       if (!highDue && !lowDue) continue;
       let rec = perRecipient.get(r.recipient);
       if (!rec) {
-        rec = { hasHighDue: false, oldestLowDue: null, maxSeq: r.seq, maxCosDecisionSeq: null };
+        rec = { maxHighSeq: 0, oldestLowDue: null, maxSeq: r.seq, maxCosDecisionSeq: null };
         perRecipient.set(r.recipient, rec);
       }
       if (r.seq > rec.maxSeq) rec.maxSeq = r.seq;
-      if (highDue) rec.hasHighDue = true;
+      if (highDue) rec.maxHighSeq = r.seq;
       if (r.recipient === "cos" && r.kind === "decision.new" && r.item_state !== "closed") {
         if (rec.maxCosDecisionSeq === null || r.seq > rec.maxCosDecisionSeq) rec.maxCosDecisionSeq = r.seq;
       }
@@ -1311,7 +1328,7 @@ export class BatchInbox {
     for (const [recipient, rec] of perRecipient) {
       if (this.closed) return;
       if (this.inflight.has(recipient)) continue;
-      const targetUrgency: UrgencyTier = rec.hasHighDue ? "high" : "low";
+      const targetUrgency: UrgencyTier = rec.maxHighSeq > 0 ? "high" : "low";
       const initialDue = rec.maxCosDecisionSeq !== null ? now : targetUrgency === "high" ? now + o.debounceMs : now;
       this.db
         .prepare(
@@ -1325,29 +1342,19 @@ export class BatchInbox {
       if (!a || o.held(a)) continue;
       if (a.status === "active") {
         const nudgedDecision = rec.maxCosDecisionSeq !== null && this.nudgeCosDecisions(a, w, now, o);
-        if (!nudgedDecision && rec.hasHighDue) this.nudge(a, w, now, o);
+        if (!nudgedDecision && rec.maxHighSeq > 0) this.nudge(a, w, now, o);
         continue;
       }
       if (!["idle", "unknown", "error"].includes(a.status)) continue;
-      // A new CoS decision.new cannot wait for retryMs behind an earlier unacked, failed or dead wake.
-      if (rec.maxCosDecisionSeq !== null && rec.maxCosDecisionSeq > w.through_seq) {
-        if (w.state === "dead") {
-          if (this.rearm(w, a, now, false, o.paused)) {
-            o.log(`inbox wake re-armed for ${recipient}`);
-            w = this.db.prepare(`SELECT * FROM inbox_wakes WHERE recipient=?`).get(recipient) as Wake;
-          }
-        } else if (
-          ["sent", "sending", "uncertain"].includes(w.state) &&
-          w.attempts < 2 &&
-          (w.state === "uncertain" || w.last_at === null || now - w.last_at >= o.debounceMs)
-        ) {
-          const nextToken = token();
-          const nextSeq = Math.max(w.through_seq, rec.maxSeq);
-          this.db
-            .prepare(`UPDATE inbox_wakes SET state='pending',token=?,due_at=?,queued_id=NULL,through_seq=?,note=NULL,recover_on_idle=0,nudged_at=NULL,urgency='high' WHERE recipient=? AND token=?`)
-            .run(nextToken, now, nextSeq, recipient, w.token);
-          w = this.db.prepare(`SELECT * FROM inbox_wakes WHERE recipient=?`).get(recipient) as Wake;
-        }
+      const newCosDecision = (rec.maxCosDecisionSeq ?? 0) > w.through_seq;
+      if ((rec.maxHighSeq > w.through_seq || newCosDecision) && ["sent", "sending", "uncertain", "dead"].includes(w.state)) {
+        const due = w.last_at === null ? now : Math.max(now, w.last_at + o.debounceMs);
+        this.db
+          .prepare(`UPDATE inbox_wakes SET state='pending',token=?,attempts=0,due_at=?,queued_id=NULL,through_seq=?,
+            host_offline_poked_id=NULL,host_offline_attempts=0,note=NULL,recover_on_idle=0,nudged_at=NULL,urgency='high'
+            WHERE recipient=? AND token=?`)
+          .run(token(), due, rec.maxSeq, recipient, w.token);
+        w = this.db.prepare(`SELECT * FROM inbox_wakes WHERE recipient=?`).get(recipient) as Wake;
       }
       if (w.state === "queued" && w.queued_id && w.host_offline_poked_id !== w.queued_id && o.releaseHostOfflineWake) {
         const queuedId = w.queued_id;
@@ -1429,25 +1436,30 @@ export class BatchInbox {
         continue;
       }
       const recovering = w.recover_on_idle === 1 && a.status === "idle";
-      const rearmed = w.state === "dead" && (recovering || now - w.due_at >= REARM_COOLDOWN_MS)
+      const errorLoop = w.note === WAKE_TURN_ERRORS && a.status === "error" && !w.recover_on_idle;
+      const rearmed = w.state === "dead" && !errorLoop && (recovering || now - w.due_at >= REARM_COOLDOWN_MS)
         && this.rearm(w, a, this.now(), recovering, o.paused);
       if (rearmed) {
         o.log(`inbox wake re-armed for ${recipient}`);
         w = this.db.prepare(`SELECT * FROM inbox_wakes WHERE recipient=?`).get(recipient) as Wake;
       }
-      if (["sent", "sending", "uncertain"].includes(w.state) && now - Math.max(w.last_at ?? now, a.idleAt ?? 0) >= o.retryMs) {
-        const state = w.attempts >= 2 ? "dead" : "pending";
+      const twiceErrored = w.state === "sent" && w.note === WAKE_TURN_ERRORS;
+      const timedOut = ["sent", "sending", "uncertain"].includes(w.state) && now - Math.max(w.last_at ?? now, a.idleAt ?? 0) >= o.retryMs;
+      if (twiceErrored || timedOut) {
+        const state = twiceErrored || w.attempts >= 2 ? "dead" : "pending";
+        const note = twiceErrored ? WAKE_TURN_ERRORS : state === "dead" ? "wake unacknowledged after two attempts; unread mail retained" : w.note;
         this.db
           .prepare(`UPDATE inbox_wakes SET state=?,due_at=?,note=? WHERE recipient=?`)
-          .run(state, now, state === "dead" ? "wake unacknowledged after two attempts; unread mail retained" : w.note, recipient);
+          .run(state, now, note, recipient);
         w = this.db.prepare(`SELECT * FROM inbox_wakes WHERE recipient=?`).get(recipient) as Wake;
         if (state === "dead") {
           o.log(`inbox wake dead for ${recipient}; unread retained; CoS may retry through orch_inbox`);
           o.dead?.(recipient, w.token, w.note ?? "wake unacknowledged after two attempts");
         }
       }
-      if (w.state === "pending" && rec.maxCosDecisionSeq !== null) {
-        const nextDue = Math.min(w.due_at, now);
+      const debounceUntil = w.last_at === null ? now : w.last_at + o.debounceMs;
+      if (w.state === "pending" && w.note !== WORKTREE_REMOVED && rec.maxCosDecisionSeq !== null) {
+        const nextDue = Math.max(Math.min(w.due_at, now), debounceUntil);
         const nextSeq = Math.max(w.through_seq, rec.maxSeq);
         if (nextDue !== w.due_at || w.urgency !== "high" || nextSeq !== w.through_seq) {
           this.db
@@ -1457,7 +1469,7 @@ export class BatchInbox {
         }
       }
       // A lead's high wake goes no sooner than gapMs after its last high wake; low-window wakes fire once matured.
-      if (w.state === "pending" && w.attempts === 0 && w.note !== RESTARTED && !this.wasRearmed(w.token)) {
+      if (w.state === "pending" && w.attempts === 0 && w.note !== RESTARTED && w.note !== WORKTREE_REMOVED && !this.wasRearmed(w.token)) {
         const gap = o.gapMs ?? 0;
         let nextUrgency = w.urgency;
         let nextDue = w.due_at;
@@ -1465,7 +1477,7 @@ export class BatchInbox {
         if (targetUrgency === "high") {
           nextUrgency = "high";
           nextSeq = Math.max(w.through_seq, rec.maxSeq);
-          const base = rec.maxCosDecisionSeq !== null ? Math.min(w.due_at, now) : Math.min(w.due_at, now + o.debounceMs);
+          const base = Math.max(Math.min(w.due_at, rec.maxCosDecisionSeq !== null ? now : now + o.debounceMs), debounceUntil);
           if (gapped(recipient)) {
             const last = gap > 0 ? this.lastWake(recipient, a.threadId) : null;
             nextDue = this.urgent(recipient, now, o.paused) || last === null ? base : Math.max(base, last + gap);
@@ -1506,11 +1518,12 @@ export class BatchInbox {
         const text = d.count || d.more ? digest(d) : bare;
         const result = await o.deliver(a, text, w.token, bare, meta);
         if (this.closed) return;
-        if (result.delivery === "held")
+        if (result.delivery === "held") {
+          const removed = result.why === WORKTREE_REMOVED;
           this.db
-            .prepare(`UPDATE inbox_wakes SET state='pending',attempts=attempts-1,due_at=? WHERE recipient=? AND token=?`)
-            .run(this.now() + o.debounceMs, recipient, w.token);
-        else {
+            .prepare(`UPDATE inbox_wakes SET state='pending',attempts=attempts-1,due_at=?,note=? WHERE recipient=? AND token=?`)
+            .run(this.now() + (removed ? REARM_COOLDOWN_MS : o.debounceMs), removed ? WORKTREE_REMOVED : w.note === WORKTREE_REMOVED ? null : w.note, recipient, w.token);
+        } else {
           const sentAt = this.now();
           const queuedId = result.delivery === "queued" ? result.queuedMessageId : null;
           if (answerLine && d.cursor && text !== bare) {
@@ -1518,8 +1531,9 @@ export class BatchInbox {
             continue;
           }
           this.db
-            .prepare(`UPDATE inbox_wakes SET state=?,queued_id=?,last_at=?,host_offline_poked_id=NULL,host_offline_attempts=0 WHERE recipient=? AND token=?`)
-            .run(queuedId ? "queued" : "sent", queuedId, sentAt, recipient, w.token);
+            .prepare(`UPDATE inbox_wakes SET state=?,queued_id=?,last_at=?,host_offline_poked_id=NULL,host_offline_attempts=0,
+              note=CASE WHEN note=? THEN NULL ELSE note END WHERE recipient=? AND token=?`)
+            .run(queuedId ? "queued" : "sent", queuedId, sentAt, WORKTREE_REMOVED, recipient, w.token);
           if (meta.ownerItemIds.length) {
             const markShown = this.db.prepare(`UPDATE inbox_entries SET owner_shown_at=? WHERE item_id=? AND owner_shown_at IS NULL`);
             for (const id of meta.ownerItemIds) markShown.run(sentAt, id);

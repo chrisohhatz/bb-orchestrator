@@ -124,6 +124,61 @@ test("a dead wake whose agent comes back from an error goes at once; a stopped a
   assert.equal(s.rearmCount(s.lead.address), 0);
 });
 
+for (const recovery of [null, "idle", "active"] as const) {
+  test(`two rapid active-to-error wake failures (recovery between attempts: ${recovery ?? "none"})`, async () => {
+    const s = setup();
+    const worker = s.e.register("T-hatzguard-263", "thread", "demo", s.lead.threadId, null, 263);
+    s.e.setStatus(worker.threadId, "idle");
+    s.e.send(s.lead, worker.address, "do the thing", null, null, { severity: "ACTION" });
+    const deaths = () => s.e.items(5000).filter((i) => i.recipient === "cos" && i.body.includes(`${worker.address}'s inbox wake is dead`));
+    const failTurn = () => {
+      s.e.setStatus(worker.threadId, "active");
+      s.clock.t += 1000;
+      s.e.setStatus(worker.threadId, "error");
+    };
+    await s.e.flush();
+    await s.run(1, 2000);
+    assert.equal(s.wakesTo(worker.threadId).length, 1);
+    failTurn();
+    await s.e.flush();
+    assert.equal(deaths().length, 0);
+    if (recovery) {
+      s.e.setStatus(worker.threadId, recovery);
+      if (recovery === "active") {
+        s.clock.t += 1000;
+        s.e.setStatus(worker.threadId, "error");
+      }
+    }
+    await s.run(1);
+    assert.equal(s.wakesTo(worker.threadId).length, 2);
+    failTurn();
+    await s.e.flush();
+    if (recovery) {
+      assert.equal(s.wake(worker.address)?.state, "sent");
+      assert.equal(deaths().length, 0);
+      await s.run(1);
+      assert.match(s.wake(worker.address)?.note ?? "", /unacknowledged/);
+      await s.run(1, REARM_COOLDOWN_MS);
+      assert.equal(s.wakesTo(worker.threadId).length, 3);
+      return;
+    }
+    assert.equal(s.wake(worker.address)?.state, "dead");
+    assert.match(s.wake(worker.address)?.note ?? "", /thread errors when woken/);
+    assert.equal(deaths().length, 1);
+    assert.match(deaths()[0]!.body, /thread errors when woken/);
+    await s.run(3, REARM_COOLDOWN_MS);
+    assert.equal(s.wakesTo(worker.threadId).length, 2);
+    assert.equal(s.wake(worker.address)?.state, "dead");
+    assert.equal(deaths().length, 1);
+    assert.equal(s.e.batch.read(worker).count, 1);
+    s.e.setStatus(worker.threadId, "active");
+    await s.e.flush();
+    s.e.setStatus(worker.threadId, "idle");
+    await s.e.flush();
+    assert.equal(s.wakesTo(worker.threadId).length, 3);
+  });
+}
+
 test("when the CoS's own wake dies, the owner gets a Needs-you card at once, never pushed; it closes once the CoS reads again", async () => {
   const s = setup();
   s.failFor.add("T-cos");

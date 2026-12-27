@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import plugin, { isOwnInboxNotice } from "../server.ts";
 import { Engine } from "../core/engine.ts";
-import { BatchInbox, INBOX_READ_BUDGET, WAKE_DIGEST_CAP, WAKE_VISIBLE_CAP, inboxResponseBytes } from "../core/batch-inbox.ts";
+import { BatchInbox, INBOX_READ_BUDGET, REARM_COOLDOWN_MS, WAKE_DIGEST_CAP, WAKE_VISIBLE_CAP, inboxResponseBytes } from "../core/batch-inbox.ts";
 import { WRITES } from "../contract.ts";
 import { testScratchDir } from "./scratch.ts";
 
@@ -155,10 +155,10 @@ const flushUntil = async (h: ReturnType<typeof host>, tid: string, check: () => 
 const visibleParts = (s: SentCall) => s.input.filter((p) => p.visibility !== "agent-only");
 const hiddenParts = (s: SentCall) => s.input.filter((p) => p.visibility === "agent-only");
 
-test("idle wakes hold for archived or missing worktrees and deliver agent-only when available", async () => {
+test("idle wakes hold for archived or missing worktrees and deliver agent-only when available", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   let worktree = "";
   let archivedAt: number | null = 1;
-  let restoreOnRead = false;
   let workspaceReads = 0;
   const h = host({
     status: "idle",
@@ -170,7 +170,6 @@ test("idle wakes hold for archived or missing worktrees and deliver agent-only w
     },
     workspaceStatus: () => {
       workspaceReads++;
-      if (restoreOnRead) mkdirSync(worktree);
       return { outcome: "unavailable", failure: { code: "path_not_found", workspacePath: worktree } };
     },
   });
@@ -185,30 +184,40 @@ test("idle wakes hold for archived or missing worktrees and deliver agent-only w
 
   await h.tools.orch_send!.execute({ to: worker.address, text: "task from lead", severity: "ACTION" }, { threadId: lead.threadId });
   const wake = () => h.db.prepare("SELECT state, attempts, due_at FROM inbox_wakes WHERE recipient=?").get(worker.address);
-  const expectHeld = async (reason: string) => {
-    const due = wake()?.due_at;
-    await flushUntil(h, cos.threadId, () => wake()?.due_at !== due || h.sends.length > 0);
+  const flush = async () => { await h.tools.orch_inbox!.execute({}, { threadId: cos.threadId }); };
+  const expectHeld = async (reason: string, backoff: number) => {
+    const due = wake()!.due_at as number;
+    t.mock.timers.setTime(due);
+    await flushUntil(h, cos.threadId, () => (wake()?.state === "pending" && wake()?.due_at !== due) || h.sends.length > 0);
     assert.equal(h.sends.length, 0, `bb must receive no send for ${reason}`);
     assert.equal(wake()?.state, "pending");
     assert.equal(wake()?.attempts, 0);
-    assert.notEqual(wake()?.due_at, due);
+    assert.equal(wake()?.due_at, Date.now() + backoff, reason);
   };
-  await expectHeld("the archived thread");
+  await expectHeld("the archived thread", 200);
   assert.equal(workspaceReads, 0);
   archivedAt = null;
-  await expectHeld("the removed worktree");
-  await expectHeld("the still-missing worktree");
-  assert.ok(workspaceReads >= 2);
+  await expectHeld("the removed worktree", REARM_COOLDOWN_MS);
+  const removedDue = wake()!.due_at as number;
+  t.mock.timers.setTime(Date.now() + 200);
+  await flush();
+  assert.equal(workspaceReads, 1);
+  assert.equal(wake()?.due_at, removedDue);
+  mkdirSync(worktree);
+  t.mock.timers.setTime(removedDue - 1);
+  await flush();
+  assert.equal(h.sends.length, 0);
   const removedLogs = () => [...h.info, ...h.warnings].filter((line) => line.includes(worker.threadId) && line.includes("worktree folder removed"));
   assert.equal(removedLogs().length, 1);
   assert.ok(!h.warnings.some((line) => line.includes("failed")));
 
-  restoreOnRead = true;
   await h.tools.orch_send!.execute({ to: "cos", text: "status update from lead", severity: "ACTION" }, { threadId: lead.threadId });
   await h.tools.orch_send!.execute({ to: "lead:demo", text: "plan from cos", severity: "ACTION" }, { threadId: cos.threadId });
-  await flushUntil(h, cos.threadId, () =>
-    ["T-cos", "T-lead", "T-w1"].every((tid) => h.sends.some((x) => x.threadId === tid && x.input.some((p) => p.text?.includes("Inbox wake")))),
-  );
+  t.mock.timers.setTime(removedDue);
+  await flushUntil(h, cos.threadId, () => h.sends.some((x) => x.threadId === worker.threadId));
+  assert.equal(h.sends.filter((x) => x.threadId === worker.threadId).length, 1);
+  t.mock.timers.setTime(Date.now() + 200);
+  await flushUntil(h, cos.threadId, () => [cos, lead].every((a) => h.sends.some((x) => x.threadId === a.threadId)));
   assert.equal(removedLogs().length, 1);
 
   for (const [tid, expected] of [

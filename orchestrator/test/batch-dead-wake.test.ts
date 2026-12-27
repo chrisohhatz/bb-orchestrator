@@ -8,6 +8,7 @@ function setup() {
   const db = new DatabaseSync(":memory:");
   const clock = { t: 100_000 };
   const sent: { threadId: string; text: string; item: Item }[] = [];
+  const logs: string[] = [];
   let failFor = new Set<string>();
   let queue = false;
   const e = new Engine(
@@ -21,7 +22,7 @@ function setup() {
       },
       mirror: () => {},
       changed: () => {},
-      log: () => {},
+      log: (line) => logs.push(line),
     },
     { batchInbox: true, inboxDebounceMs: 2000, resendMs: 10_000 },
   );
@@ -36,7 +37,7 @@ function setup() {
     }
   };
   const toCos = () => e.items().filter((i) => i.recipient === "cos" && i.sender === "orchestrator" && /inbox wake is dead/.test(i.body));
-  return { db, e, clock, sent, cos, lead, run, toCos, fail: (s: Set<string>) => (failFor = s), queued: () => (queue = true) };
+  return { db, e, clock, sent, logs, cos, lead, run, toCos, fail: (s: Set<string>) => (failFor = s), queued: () => (queue = true) };
 }
 
 test("a wake that fails until it dies is told to the CoS once, and that notice wakes the CoS", async () => {
@@ -77,6 +78,34 @@ test("a replacement holder never inherits the old holder's dead wake: its own ma
   assert.ok(s.sent.some((x) => x.threadId === "T-lead2" && x.item.id.startsWith("wake:")), "the new lead is woken for the mail it took over");
   assert.equal(s.e.batch.read(next).count, 1);
 });
+
+for (const state of ["sent", "sending", "uncertain", "dead"] as const) {
+  test(`fresh high mail replaces an exhausted ${state} wake for the same worker`, async () => {
+    const s = setup();
+    const worker = s.e.register("T-pr-zero-54", "thread", "demo", s.lead.threadId, null, 54);
+    s.e.setStatus(worker.threadId, "idle");
+    s.e.send(s.lead, worker.address, "earlier mail", null, null, { severity: "ACTION" });
+    await s.e.flush();
+    const wake = () => s.e.batch.wakes().find((w) => w.recipient === worker.address)!;
+    const old = wake();
+    s.db.prepare("UPDATE inbox_wakes SET state=?, attempts=2, last_at=?, note=? WHERE recipient=?")
+      .run(state, s.clock.t, state === "dead" ? "thread errors when woken" : null, worker.address);
+    if (state === "dead") s.e.setStatus(worker.threadId, "error");
+    s.clock.t += 11_000;
+    s.e.send(s.lead, worker.address, "new needs-reply mail", null, null, { severity: "ACTION", needsReply: true });
+    await s.e.flush();
+    assert.notEqual(wake().token, old.token, "new mail gets a fresh token");
+    assert.ok(wake().through_seq > old.through_seq);
+    s.clock.t += 2000;
+    await s.e.flush();
+    const sends = s.sent.filter((x) => x.threadId === worker.threadId);
+    assert.equal(sends.length, 1);
+    assert.match(sends[0]!.text, /new needs-reply mail/);
+    assert.equal(wake().attempts, 1, "first send uses a clean attempt budget");
+    assert.equal(s.toCos().length, 0);
+    assert.ok(!s.logs.some((line) => line.includes(`inbox wake dead for ${worker.address}`)));
+  });
+}
 
 test("mail to a worker observed archived leaves the unread inbox and stays recoverable", async () => {
   const s = setup();

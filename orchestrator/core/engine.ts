@@ -1,7 +1,7 @@
 import { agentOwnerAction, answerOwnerRecheck, changeOwnerAction, sweepOwnerActions } from "./owner-actions.ts";
 import { cosLine, feedPage, feedThread, ownerMailPrint, type CosLineEntry, type FeedFilter, type FeedMsg, type FeedPage, type FeedPrompt, type FeedSource, type FeedThread } from "./feed.ts";
 import { BUSY_STATUSES } from "./attach-state.ts";
-import { BatchInbox, DROPPED, REARM_CAP, REARM_COOLDOWN_MS, REARM_WINDOW_MS, type HostOfflineReleaseResult, type MailPolicy, type WakeMeta } from "./batch-inbox.ts";
+import { BatchInbox, DROPPED, REARM_CAP, REARM_COOLDOWN_MS, REARM_WINDOW_MS, WAKE_TURN_ERRORS, type HostOfflineReleaseResult, type MailPolicy, type WakeMeta } from "./batch-inbox.ts";
 import {
   classifyWakeItem,
   decideWakeRuleProposal,
@@ -1514,6 +1514,7 @@ export class Engine {
         active_at=CASE WHEN ?='active' THEN COALESCE(active_at,?) ELSE NULL END
         WHERE thread_id=?`).run(status, idle, idle, status, status, status, this.now(), threadId);
       if (status !== "active") this.clearSilentFlag(threadId);
+      if (this.settings.batchInbox) this.batch.observeWakeTurn(cur, status);
       return status === "idle" && cur.status !== "idle" && (prev.wake_recovery_pending || cur.status === "error" || cur.status === "unknown")
         && this.settings.batchInbox && !(cur.project && this.project(cur.project)?.heldAt)
         && this.batch.rearmOnIdle(cur, (id) => this.importPaused(id));
@@ -1741,7 +1742,7 @@ export class Engine {
   /** When the wake timer must next flush (batched inbox): a pending wake or an unread deadline still to come, or null. */
   nextWakeAt(): number | null {
     if (this.closed) return null;
-    return this.batch.nextDue(this.now(), (itemId) => this.importPaused(itemId), (recipient) => this.steerAt(recipient), this.steerCheckedAt, undefined, this.settings.inboxDebounceMs);
+    return this.batch.nextDue(this.now(), (itemId) => this.importPaused(itemId), (recipient) => this.steerAt(recipient), this.steerCheckedAt);
   }
 
   /** The end of the window the last flush's passes checked for crossed nudge thresholds. */
@@ -1793,7 +1794,7 @@ export class Engine {
         await pass();
         if (this.closed) return;
         const now = this.now();
-        crossed = this.batch.cameDue(since, now, paused, (recipient) => this.steerAt(recipient), undefined, this.settings.inboxDebounceMs);
+        crossed = this.batch.cameDue(since, now, paused, (recipient) => this.steerAt(recipient));
         this.steerCheckedAt = now;
         if (!crossed) break;
         since = now;
@@ -1938,8 +1939,11 @@ export class Engine {
   }
 
   private wakeDead(recipient: string, note: string, token: string): void {
-    if (!this.batch.wasRearmed(token) && recipient !== "cos" && this.agentByAddress("cos")) {
-      const body = `${recipient}'s inbox wake is dead (${note}). Its unread mail is kept. The wake re-arms by itself when ${recipient} recovers from an error, or ${REARM_COOLDOWN_MS / 60_000} min after it died (at most ${REARM_CAP} times in ${REARM_WINDOW_MS / 3_600_000} h). Check the thread, then retry now with orch_inbox(retry_wake=${JSON.stringify(recipient)}).`;
+    if ((note === WAKE_TURN_ERRORS || !this.batch.wasRearmed(token)) && recipient !== "cos" && this.agentByAddress("cos")) {
+      const recovery = note === WAKE_TURN_ERRORS
+        ? "The wake can resume when the thread recovers or new high-priority mail arrives."
+        : `The wake re-arms by itself when ${recipient} recovers from an error, or ${REARM_COOLDOWN_MS / 60_000} min after it died (at most ${REARM_CAP} times in ${REARM_WINDOW_MS / 3_600_000} h).`;
+      const body = `${recipient}'s inbox wake is dead (${note}). Its unread mail is kept. ${recovery} Check the thread, then retry now with orch_inbox(retry_wake=${JSON.stringify(recipient)}).`;
       const it = this.put({ recipient: "cos", sender: "orchestrator", kind: "notice", body, key: `wake-dead:${recipient}:${token}`, needsAck: false });
       this.batch.policy(it.id, { severity: "ACTION" });
     } else this.stuckInboxes();

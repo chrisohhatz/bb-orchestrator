@@ -75,12 +75,16 @@ test("every always-high kind wakes at once and cannot be lowered by rules", asyn
   await s.step();
   assert.equal(s.wakesOf(s.lead).length, 2, "decision answer wakes lead");
   s.ackLatest(s.lead);
+  assert.equal(s.wakesOf(s.cos).length, 2, "the owner's decision-answer copy wakes CoS");
+  const answerCopy = s.wakesOf(s.cos)[1]!;
+  assert.match(answerCopy.text, /Robin answered.*option 1 "Yes"/);
 
   // 4. Decision relay (orch_send with ref=d-..., even without severity) -> thread
   s.e.send(s.lead, s.worker.address, "Owner said yes.", null, d1.id);
   await s.step();
   assert.equal(s.wakesOf(s.worker).length, 1, "decision relay wakes thread even without explicit severity");
   s.ackLatest(s.worker);
+  assert.equal(s.wakesOf(s.cos).length, 2);
 
   // 5. Owner direct message -> lead
   s.e.ownerMessage("kite", "Pause the migration.");
@@ -88,11 +92,18 @@ test("every always-high kind wakes at once and cannot be lowered by rules", asyn
   assert.equal(s.wakesOf(s.lead).length, 3, "owner direct message wakes lead");
   assert.match(s.wakesOf(s.lead).at(-1)!.text, /Pause the migration/);
   s.ackLatest(s.lead);
+  assert.equal(s.wakesOf(s.cos).length, 3, "the new owner-message copy wakes CoS while the answer copy remains unread");
+  const directCopy = s.wakesOf(s.cos)[2]!;
+  assert.notEqual(directCopy.item.id, answerCopy.item.id);
+  assert.match(directCopy.text, /copy of Robin's direct message.*Pause the migration/);
 
   // 6. Owner message to CoS -> CoS
   s.e.ownerCosMessage("What is the status?");
   await s.step();
-  assert.equal(s.wakesOf(s.cos).length, 2, "owner.cos wakes CoS");
+  assert.equal(s.wakesOf(s.cos).length, 4, "owner.cos wakes CoS while the earlier copies remain unread");
+  const ownerWake = s.wakesOf(s.cos)[3]!;
+  assert.notEqual(ownerWake.item.id, directCopy.item.id);
+  assert.match(ownerWake.text, /What is the status\?/);
   s.ackLatest(s.cos);
 
   // 7. Deliverable approved, changes, and next steps -> lead
