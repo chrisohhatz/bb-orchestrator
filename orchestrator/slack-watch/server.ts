@@ -124,6 +124,7 @@ export function registerSlackWatch(bb: BbPluginApi, deps: ServerDeps) {
   const overdueProfiles = new Set<string>();
   const progressByProfile = new Map<string, { since: number; staleAlerted: boolean }>();
   let overdueTimer: ReturnType<typeof setInterval> | null = null;
+  let checkingSince: number | null = null;
   const checkOverdue = () => {
     try {
       const profiles: WatchProfile[] = store.all();
@@ -135,7 +136,7 @@ export function registerSlackWatch(bb: BbPluginApi, deps: ServerDeps) {
         if (p.config.paused || !p.config.channels.length) continue;
         const previous = progressByProfile.get(name);
         const lastSuccess = Math.max(0, ...Object.values(p.scans).map((s) => Math.max(s.lastRead ?? 0, s.heartbeat ?? 0)));
-        const since = lastSuccess || (p.enabledAt ?? previous?.since ?? at);
+        const since = Math.max(lastSuccess, p.enabledAt ?? 0, checkingSince ?? at);
         const progress = previous?.since === since ? previous : { since, staleAlerted: false };
         progressByProfile.set(name, progress);
         if (at - since <= STALE_MS) continue;
@@ -159,6 +160,7 @@ export function registerSlackWatch(bb: BbPluginApi, deps: ServerDeps) {
   const stopOverdueCheck = () => {
     if (overdueTimer) clearInterval(overdueTimer);
     overdueTimer = null;
+    checkingSince = null;
     overdueProfiles.clear();
   };
   const available = (r: Route) => {
@@ -421,6 +423,7 @@ export function registerSlackWatch(bb: BbPluginApi, deps: ServerDeps) {
             continue;
           }
           if (overdueTimer === null) {
+            checkingSince = now();
             checkOverdue();
             overdueTimer = setInterval(checkOverdue, deps.overdueCheckMs ?? OVERDUE_CHECK_MS);
           }

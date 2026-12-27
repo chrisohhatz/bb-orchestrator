@@ -793,6 +793,11 @@ test("a watcher with repeated step timeouts alarms once until a good read", { ti
   assert.equal((await f.setup()).exitCode, 0);
   f.advance(4 * 60_000);
   assert.equal((await f.cli(["resume", "alice"])).exitCode, 0);
+  const profile = f.store.get("alice");
+  profile.scans.C123!.lastRead = f.deps.now();
+  f.advance(2 * 60 * 60_000);
+  profile.nextAt = f.deps.now();
+  f.store.save(profile);
   const first = f.holdNextHistory();
   const service = f.start(stop.signal);
   const timeout = async (read: typeof first) => {
@@ -804,8 +809,9 @@ test("a watcher with repeated step timeouts alarms once until a good read", { ti
   };
   const check = () => new Promise<void>((resolve) => setTimeout(resolve, 90));
   try {
+    assert.equal(await within(first.entered.then(() => true), 2500), true);
+    assert.deepEqual(f.staleAlerts, [], "the watch loop gives an old profile time to make its first read");
     await timeout(first);
-    assert.deepEqual(f.staleAlerts, [], "a profile set up long ago gets its grace period on enable");
     for (let minute = 1; minute <= 16; minute++) {
       const read = f.holdNextHistory();
       f.advance(60_000);
@@ -832,6 +838,46 @@ test("a watcher with repeated step timeouts alarms once until a good read", { ti
     await check();
     assert.deepEqual(f.staleAlerts, ["alice", "alice"], "a new stale episode alarms after the successful read");
     assert.deepEqual(f.alerts, ["alice"], "the distinct overdue alarm also latches through this episode");
+  } finally {
+    stop.abort();
+    await service;
+    await f.close();
+  }
+});
+
+test("re-enabling a paused watcher starts a fresh stale grace period", { timeout: 6500 }, async () => {
+  const f = fixture(undefined, { overdueCheckMs: 20 });
+  const stop = new AbortController();
+  assert.equal((await f.setup()).exitCode, 0);
+  assert.equal((await f.cli(["resume", "alice"])).exitCode, 0);
+  const alice = f.store.get("alice");
+  alice.scans.C123!.lastRead = f.deps.now();
+  f.store.save(alice);
+  assert.equal((await f.cli(["pause", "alice"])).exitCode, 0);
+  f.store.add({
+    ...alice.config,
+    profile: "keeper",
+    paused: false,
+    channels: [{ id: "C456", source: "keeper-slack", to: "cos" }],
+  }, alice.identity, alice.scans.C123!.baseline);
+  new Credentials(join(f.dir, "credentials")).write("keeper", "xoxb-fixture");
+  const keeperRead = f.holdNextHistory();
+  const service = f.start(stop.signal);
+  try {
+    assert.equal(await within(keeperRead.entered.then(() => true), 2500), true, "the shared watch loop is already checking");
+    keeperRead.release(Response.json({ ok: true, messages: [] }));
+    assert.equal((await within(f.cli(["routes", "alice"]), 1000))?.exitCode, 0);
+    const keeper = f.store.get("keeper");
+    f.advance(60 * 60_000);
+    keeper.scans.C456!.lastRead = f.deps.now();
+    keeper.nextAt = f.deps.now() + 60_000;
+    f.store.save(keeper);
+
+    assert.equal((await f.cli(["resume", "alice"])).exitCode, 0);
+    const aliceRead = f.holdNextHistory();
+    assert.equal(await within(aliceRead.entered.then(() => true), 2500), true);
+    await new Promise<void>((resolve) => setTimeout(resolve, 90));
+    assert.deepEqual(f.staleAlerts, [], "a fresh enable takes precedence over an old read while paused");
   } finally {
     stop.abort();
     await service;
