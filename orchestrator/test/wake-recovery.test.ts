@@ -15,10 +15,12 @@ function setup() {
   const sent: { threadId: string; text: string; item: Item }[] = [];
   const pushed: string[] = [];
   const failFor = new Set<string>();
+  const removedWorktrees = new Set<string>();
   const db = new DatabaseSync(":memory:");
   const ports = {
       now: () => clock.t,
       deliver: async (threadId: string, text: string, item: Item): Promise<DeliverResult> => {
+        if (removedWorktrees.has(threadId)) return { delivery: "held", why: "worktree folder removed" };
         if (failFor.has(threadId)) throw new Error("bb unreachable");
         sent.push({ threadId, text, item });
         return { delivery: "sent" };
@@ -56,7 +58,7 @@ function setup() {
   const allStuckCards = () => (db.prepare(`SELECT COUNT(*) AS n FROM decisions WHERE json_extract(json, '$.request_key') LIKE 'inbox-stuck:%'`).get() as { n: number }).n;
   const rearmCount = (address: string) => (db.prepare("SELECT COUNT(*) AS n FROM inbox_wake_rearms WHERE recipient=?").get(address) as { n: number }).n;
   const item = (id: string) => e.items(5000).find((i) => i.id === id);
-  return { item, db, e, clock, sent, pushed, failFor, cos, lead, wakesTo, wake, run, kill, tick, stuckCards, stuckCosNotices, openNotices, allStuckCards, rearmCount, restart };
+  return { item, db, e, clock, sent, pushed, failFor, removedWorktrees, cos, lead, wakesTo, wake, run, kill, tick, stuckCards, stuckCosNotices, openNotices, allStuckCards, rearmCount, restart };
 }
 
 test("a dead wake re-arms by itself after the cooldown, at most REARM_CAP times in the window", async () => {
@@ -129,7 +131,7 @@ for (const recovery of [null, "idle", "active"] as const) {
     const s = setup();
     const worker = s.e.register("T-hatzguard-263", "thread", "demo", s.lead.threadId, null, 263);
     s.e.setStatus(worker.threadId, "idle");
-    s.e.send(s.lead, worker.address, "do the thing", null, null, { severity: "ACTION" });
+    const mail = s.e.send(s.lead, worker.address, "do the thing", null, null, { severity: "ACTION" });
     const deaths = () => s.e.items(5000).filter((i) => i.recipient === "cos" && i.body.includes(`${worker.address}'s inbox wake is dead`));
     const failTurn = () => {
       s.e.setStatus(worker.threadId, "active");
@@ -170,7 +172,7 @@ for (const recovery of [null, "idle", "active"] as const) {
     assert.equal(s.wakesTo(worker.threadId).length, 2);
     assert.equal(s.wake(worker.address)?.state, "dead");
     assert.equal(deaths().length, 1);
-    assert.equal(s.e.batch.read(worker).count, 1);
+    assert.equal(s.e.batch.readAt(mail.id), null);
     s.e.setStatus(worker.threadId, "active");
     await s.e.flush();
     s.e.setStatus(worker.threadId, "idle");
@@ -301,14 +303,20 @@ test("a thread mid-turn is never stuck, however long its turn runs, nor until it
   assert.equal(s.openNotices().length, 0, "a thread that starts a turn leaves the alarm");
 });
 
-test("an idle thread whose wake died, and a stopped one, get one CoS notice after the hour and no owner card", async () => {
+test("a stopped thread never makes the notice, and a genuinely stuck idle thread still does", async () => {
   const s = setup();
   const idle = s.e.register("T-w1", "thread", "demo", "T-lead");
   const stopped = s.e.register("T-w2", "thread", "demo", "T-lead");
+  const ended = s.e.register("T-w3", "thread", "demo", "T-lead");
+  const task = s.e.ownerScopeThread(ended.threadId, { name: "Finished work" }).task;
   s.e.setStatus(idle.threadId, "idle");
   s.e.setStatus(stopped.threadId, "stopped");
+  s.e.setStatus(ended.threadId, "stopped");
   s.e.send(s.lead, idle.address, "do the thing", null, null, { severity: "ACTION" });
-  s.e.send(s.lead, stopped.address, "and this", null, null, { severity: "ACTION" });
+  const restartable = s.e.send(s.lead, stopped.address, "and this", null, null, { severity: "ACTION" });
+  const finished = s.e.send(s.lead, ended.address, "and that", null, null, { severity: "ACTION" });
+  assert.throws(() => s.e.dropTask(ended, task.id), /only a lead/);
+  s.e.dropTask(s.lead, task.id);
   s.failFor.add("T-w1");
   await s.kill(idle.address);
   s.e.batch.ack(s.cos, s.e.batch.read(s.cos).cursor!);
@@ -317,8 +325,57 @@ test("an idle thread whose wake died, and a stopped one, get one CoS notice afte
   s.tick();
   assert.equal(s.stuckCosNotices().length, 1);
   assert.match(s.stuckCosNotices()[0]!.body, new RegExp(`${idle.address}: idle\n`));
-  assert.match(s.stuckCosNotices()[0]!.body, new RegExp(`${stopped.address}: stopped \\(needs a Start\\)`));
+  assert.doesNotMatch(s.stuckCosNotices()[0]!.body, new RegExp(stopped.address));
+  assert.doesNotMatch(s.stuckCosNotices()[0]!.body, new RegExp(ended.address));
+  assert.equal(s.item(restartable.id)?.state, "pending");
+  assert.match(s.item(finished.id)?.note ?? "", /task.*dropped/);
   assert.equal(s.stuckCards().length, 0);
+  s.e.setStatus(s.cos.threadId, "archived");
+  s.tick();
+  assert.match(s.stuckCards()[0]?.ask?.question ?? "", new RegExp(idle.address));
+  assert.doesNotMatch(s.stuckCards()[0]!.ask!.question, new RegExp(stopped.address));
+  s.e.setStatus(stopped.threadId, "active");
+  s.e.setStatus(stopped.threadId, "idle");
+  s.clock.t += STUCK_MS;
+  s.tick();
+  assert.match(s.stuckCards()[0]?.ask?.question ?? "", new RegExp(stopped.address));
+});
+
+test("a removed-worktree error and a done task close the existing notice and stuck card", async () => {
+  const s = setup();
+  const removed = s.e.register("T-gone", "thread", "demo", "T-lead");
+  const finished = s.e.register("T-done", "thread", "demo", "T-lead");
+  const task = s.e.ownerScopeThread(finished.threadId, { name: "Scoping is done" }).task;
+  s.e.setStatus(removed.threadId, "error");
+  s.e.setStatus(finished.threadId, "idle");
+  const goneMail = s.e.send(s.lead, removed.address, "worktree mail", null, null, { severity: "ACTION" });
+  const doneMail = s.e.send(s.lead, finished.address, "task mail", null, null, { severity: "ACTION" });
+  const cosMail = s.e.send(s.lead, "cos", "CoS mail", null, null, { severity: "ACTION" });
+  s.clock.t += STUCK_MS;
+  s.tick();
+  assert.equal(s.openNotices().length, 1);
+  const stuckCard = s.stuckCards()[0]!;
+  assert.match(stuckCard.ask!.question, new RegExp(removed.address));
+  assert.match(stuckCard.ask!.question, new RegExp(finished.address));
+
+  const card = s.e.ask(s.lead, {
+    title: "Scoping done?",
+    question: "Approve?",
+    options: [{ label: "Approve" }, { label: "Wait" }],
+    scopingDone: { task: task.id, summary: "Finished", doc: "/project/findings.md" },
+  });
+  s.e.personAnswer(card.id, s.e.decision(card.id)!.rev, "1", null, "desktop");
+  assert.equal(s.e.task(task.id)?.state, "done");
+  s.removedWorktrees.add(removed.threadId);
+  s.e.batch.readOne(cosMail.id);
+  await s.run(3, MIN);
+  const leadCursor = s.e.batch.read(s.lead).cursor;
+  if (leadCursor) s.e.batch.ack(s.lead, leadCursor);
+  s.tick();
+  assert.match(s.item(goneMail.id)?.note ?? "", /worktree.*removed/);
+  assert.match(s.item(doneMail.id)?.note ?? "", /task.*done/);
+  assert.deepEqual(s.stuckCards().map((d) => d.ask!.question), []);
+  assert.equal(s.openNotices().length, 0);
 });
 
 test("an agent that reads part of its mail after its wake died is woken again for the rest at once", async () => {
@@ -618,7 +675,7 @@ test("the CoS notice follows current members and statuses, also across a new CoS
   s.e.setStatus(a!.threadId, "stopped");
   s.clock.t += STUCK_MS;
   s.tick();
-  assert.match(s.openNotices()[0]!.body, new RegExp(`${a!.address}: stopped.*needs a Start`));
+  assert.ok(s.openNotices().every((i) => !i.body.includes(a!.address)));
   s.e.setStatus(s.cos.threadId, "archived");
   s.e.batch.ack(a!, s.e.batch.read(a!).cursor!);
   s.e.send(s.lead, b!.address, "and this", null, null, { severity: "ACTION" });

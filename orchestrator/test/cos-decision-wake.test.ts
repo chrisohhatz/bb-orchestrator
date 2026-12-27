@@ -388,4 +388,8 @@ test("repeated failing CoS deliveries still reach dead state and trip wakeFailin
   await s.run(RESEND);
   assert.equal(s.e.batch.wakeState("cos"), "dead", "wake transitions to dead after retryMs");
   assert.equal(s.e.batch.wakeFailing("cos", s.cos.threadId, s.clock.t), true, "stuck-inbox alarm sees failing wake");
+  const digest = s.e.batch.read(s.cos);
+  assert.equal(digest.count, 3);
+  assert.ok(digest.cursor);
+  assert.equal(s.e.batch.wakeFailing("cos", s.cos.threadId, s.clock.t), false, "a read clears the alarm without acking the cursor");
 });

@@ -53,7 +53,6 @@ test("the successor takes the lead's address and its unread mail; the next wake 
   assert.equal(s.e.agentByAddress("lead:demo")!.threadId, "T-lead2");
   assert.equal(s.e.agentByThread("T-lead"), null, "the old holder is retired");
   assert.equal(s.e.items().filter((i) => i.state === "dead").length, 0, "its mail is kept, not dead-lettered");
-  assert.equal(s.e.batch.read(succ).count, 1, "the successor reads the mail the old holder never read");
   await s.tick();
   assert.ok(wokeAt(s.woke, "T-lead2", "unread before the move"), "the wake carries it to the new thread");
   assert.ok(!s.woke.some((w) => w.threadId === "T-lead"), "nothing goes to the old thread");
@@ -108,7 +107,7 @@ test("a stuck-inbox card raised by the old CoS thread's re-armed wake is withdra
   s.clock.t += 61_000;
   s.e.tick();
   assert.equal(card()?.state, "withdrawn", "no stuck card against a successor whose wake is healthy");
-  s.e.batch.ack(cos2, s.e.batch.read(cos2).cursor!);
+  assert.match(s.e.batch.read(cos2).text, /for the CoS/);
   s.clock.t += 61_000;
   s.e.tick();
   assert.equal(s.db.prepare(`SELECT 1 FROM inbox_stuck_members`).get(), undefined, "the episode ends once the successor reads");
@@ -137,9 +136,9 @@ test("the owner's open direct messages become unread for the successor, which ac
   s.e.batch.ack(s.lead, cursor);
   assert.equal(s.e.batch.read(s.lead).count, 0, "the old holder read it, but never acked it with a note");
   const succ = s.e.moveRole(s.lead.threadId, "T-lead2", "handoff.md");
-  assert.match(s.e.batch.read(succ).text, /please look at the build/, "unread again for the new reader");
   await s.tick();
   assert.ok(wokeAt(s.woke, "T-lead2", "please look at the build"));
+  assert.match(s.e.batch.read(succ).text, /please look at the build/, "unread again for the new reader");
   s.e.ack(succ, m.id, "done", "on it");
   assert.equal(s.e.items().find((i) => i.id === m.id)!.state, "closed");
 });

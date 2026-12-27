@@ -64,6 +64,22 @@ test("a queued wake removed before it went is told to the CoS", async () => {
   assert.match(s.toCos()[0]!.body, /queued wake cancelled/);
 });
 
+test("only a successfully delivered inline digest whose turn ended idle escapes dead-wake notices", async () => {
+  for (const end of ["idle", "error"] as const) {
+    const s = setup();
+    const worker = s.e.register("T-w", "thread", "demo", s.lead.threadId);
+    s.e.setStatus(worker.threadId, "idle");
+    const mail = s.e.send(s.lead, worker.address, "handle this", null, null, { severity: "ACTION" });
+    await s.run(2);
+    assert.match(s.sent.find(({ threadId }) => threadId === worker.threadId)?.text ?? "", new RegExp(mail.id));
+    s.e.setStatus(worker.threadId, "active");
+    s.e.setStatus(worker.threadId, end);
+    await s.run(5);
+    assert.equal(s.toCos().length, end === "idle" ? 0 : 1, `turn ended ${end}`);
+    assert.equal(s.e.batch.readAt(mail.id), null, "no cursor ack");
+  }
+});
+
 test("a replacement holder never inherits the old holder's dead wake: its own mail wakes it", async () => {
   const s = setup();
   s.fail(new Set(["T-lead"]));
@@ -107,13 +123,29 @@ for (const state of ["sent", "sending", "uncertain", "dead"] as const) {
   });
 }
 
-test("mail to a worker observed archived leaves the unread inbox and stays recoverable", async () => {
+test("mail to an archived worker closes with an audit reason and a sender notice", async () => {
   const s = setup();
   const worker = s.e.register("T-w", "thread", "demo", "T-lead");
   const m = s.e.send(s.lead, worker.address, "do the thing", null, null, { severity: "ACTION" });
+  const second = s.e.send(s.lead, worker.address, "one more thing", null, null, { severity: "ACTION" });
+  const other = s.e["put"]({ recipient: worker.address, sender: s.cos.address, kind: "notice", body: "from the CoS", needsAck: true });
   s.e.setStatus(worker.threadId, "archived");
-  assert.equal(s.e.deadLetters()[0]!.id, m.id);
+  s.e.tick();
+  s.e.tick();
+  const items = s.e.items();
+  for (const mail of [m, second, other]) {
+    const closed = items.find((item) => item.id === mail.id);
+    assert.equal(closed?.state, "closed");
+    assert.match(closed?.note ?? "", /archived/);
+  }
+  for (const [sender, mail] of [[s.lead, m], [s.cos, other]] as const) {
+    const notices = items.filter((i) => i.recipient === sender.address && i.body.includes(mail.id));
+    assert.equal(notices.length, 1);
+    assert.match(notices[0]!.body, /archived/);
+    assert.doesNotMatch(notices[0]!.body, /\n/);
+  }
   assert.equal(s.e.batch.wakes().some((wake) => wake.recipient === worker.address), false);
+  assert.equal(s.toCos().length, 0);
 });
 
 test("when the CoS's own wake dies, the owner's Needs you gets it", async () => {

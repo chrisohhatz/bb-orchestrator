@@ -11,13 +11,15 @@ function setup() {
   return { e, db, lead, w };
 }
 
-test("an archive observation retires a worker and keeps its waiting mail recoverable", () => {
+test("an archive observation retires a worker and keeps its closed mail in the audit trail", () => {
   const s = setup();
   const it = s.e.send(s.lead, s.w.address, "Still there?", null);
   s.e.setStatus("T-w1", "archived");
   assert.equal(s.e.agentByAddress(s.w.address), null, "the address is free");
   assert.equal(s.e.agents().some((a) => a.threadId === "T-w1"), false);
-  assert.equal(s.e.deadLetters()[0]!.id, it.id);
+  const closed = s.e.items().find((item) => item.id === it.id);
+  assert.equal(closed?.state, "closed");
+  assert.match(closed?.note ?? "", /archived/);
   assert.ok(s.e.board().some((b) => b.kind === "archived" && b.ref === "T-w1"), "the Board says why it went");
   assert.equal(s.e.board().some((b) => b.kind === "resolved" && b.ref === "T-w1"), false, "no Archive button for a thread bb archived already");
   assert.match(s.e.resolve(s.lead, s.w.address, { holder: null, prMerged: false, lastReadAt: null }), /already resolved/);
@@ -37,7 +39,9 @@ test("re-registering a resolved worker gives its new address open mail", () => {
   s.e.tick();
   assert.equal(s.e.items().find((item) => item.id === pending.id)!.state, "pending");
   s.e.setStatus(next.threadId, "archived");
-  assert.equal(s.e.deadLetters()[0]!.id, pending.id);
+  const closed = s.e.items().find((item) => item.id === pending.id);
+  assert.equal(closed?.state, "closed");
+  assert.match(closed?.note ?? "", /archived/);
   assert.throws(() => s.e.send(s.lead, next.address, "Check new work", null), /no agent at/);
 });
 

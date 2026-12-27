@@ -1525,9 +1525,13 @@ export class Engine {
     if ((cur.status === "archived") !== (status === "archived")) this.ports.changed([LIVE]);
     if (status === "archived" && cur.role === "thread") {
       tx(this.db, () => {
+        const closeUnread = this.settings.batchInbox && !gone && !BUSY_STATUSES.has(cur.status);
+        if (closeUnread) this.closeFinishedMail(cur.address, "its recipient thread was archived");
         this.releaseRole(threadId, gone ? "missing" : "observed_archive");
         this.boardAdd("archived", "orchestrator", cur.project, `${cur.address} retired: ${gone ? "bb no longer has its thread" : "its thread was archived in bb"}`,
-          "Waiting mail is recoverable in the CoS's dead letters.", threadId);
+          closeUnread
+            ? "The audit trail records closed unread mail and senders receive a notice."
+            : "Waiting mail is recoverable in the CoS's dead letters.", threadId);
       });
     }
   }
@@ -1766,6 +1770,7 @@ export class Engine {
   async flush(): Promise<void> {
     if (this.closed) return;
     if (this.settings.batchInbox) {
+      this.closeFinishedInboxes();
       const paused = (itemId: string) => this.importPaused(itemId);
       const pass = () => this.batch.flush({
         debounceMs: this.settings.inboxDebounceMs,
@@ -1910,13 +1915,55 @@ export class Engine {
         AND i.state IN ('pending','delivered') AND i.kind <> 'owner.message'
         AND NOT (i.kind = 'notice' AND i.needs_ack = 0 AND substr(COALESCE(i.send_key, ''), 1, 8) = 'acknote:')
         AND (? IS NULL OR i.id = ?)`).all(holder, itemId, itemId) as { id: string }[];
+    this.closeSupersededMail(rows, RETIRED_THREAD_CLOSE);
+  }
+
+  private closeSupersededMail(rows: { id: string }[], reason: string): void {
     const now = this.now();
     const close = this.db.prepare(`UPDATE items SET state = 'closed', note = ?, dead_seq = ?, dead_at = ?, closed_at = ?,
       outcome = 'superseded', on_board = 0 WHERE id = ?`);
     for (const { id } of rows) {
-      close.run(RETIRED_THREAD_CLOSE, this.nextDeadSeq(), now, now, id);
+      close.run(reason, this.nextDeadSeq(), now, now, id);
       this.batch.dropped(id);
     }
+  }
+
+  private finishedInbox(a: Pick<Agent, "role" | "status" | "address" | "project" | "threadId">): string | null {
+    if (a.role !== "thread") return null;
+    if (a.status === "archived") return "its recipient thread was archived";
+    if (BUSY_STATUSES.has(a.status)) return null;
+    if (a.status === "error" && this.batch.worktreeRemoved(a.address)) return "its recipient thread's worktree was removed";
+    const task = this.db.prepare(`SELECT COALESCE(scoping_tasks.id, tasks.id) AS id, COALESCE(scoping_tasks.state, tasks.state) AS state
+      FROM spawns LEFT JOIN scoping_tasks ON scoping_tasks.id=spawns.scope_task AND scoping_tasks.project=?
+      LEFT JOIN tasks ON tasks.id=spawns.task AND tasks.project=? WHERE spawns.thread_id=?`)
+      .get(a.project, a.project, a.threadId) as { id: string | null; state: string | null } | undefined;
+    if (task?.id && (task.state === "done" || task.state === "shipped" || task.state === "dropped"))
+      return `its recipient thread's task ${task.id} is ${task.state}`;
+    return null;
+  }
+
+  private closeFinishedMail(address: string, reason: string): void {
+    const rows = this.db.prepare(`SELECT i.* FROM inbox_entries e JOIN items i ON i.id=e.item_id
+      WHERE e.recipient=? AND e.acked_at IS NULL AND i.state IN ('pending','delivered')
+      AND i.kind NOT IN ('owner.message','owner.cos') AND NOT EXISTS (SELECT 1 FROM external_mail x WHERE x.item_id=i.id)`)
+      .all(address) as ItemRow[];
+    if (!rows.length) return;
+    this.closeSupersededMail(rows, reason);
+    this.deadCloseNotices(rows.filter((r) => r.send_key?.startsWith(DEAD_CLOSE_NOTICE) !== true).map(toItem), "orchestrator", reason, "finished");
+    this.ports.changed();
+  }
+
+  private closeFinishedInboxes(): void {
+    const rows = this.db.prepare(`SELECT a.role, a.status, a.address, a.project, a.thread_id AS threadId
+      FROM agents a WHERE a.retired_at IS NULL AND a.role='thread'
+      AND EXISTS (SELECT 1 FROM inbox_entries e WHERE e.recipient=a.address AND e.acked_at IS NULL)`)
+      .all() as Pick<Agent, "role" | "status" | "address" | "project" | "threadId">[];
+    tx(this.db, () => {
+      for (const a of rows) {
+        const reason = this.finishedInbox(a);
+        if (reason) this.closeFinishedMail(a.address, reason);
+      }
+    });
   }
 
   private dead(it: Item, why: string): void {
@@ -1939,6 +1986,11 @@ export class Engine {
   }
 
   private wakeDead(recipient: string, note: string, token: string): void {
+    const a = this.liveAt(recipient);
+    if (!a || this.quietWorker(a) || !this.batch.wakeFailing(recipient, a.threadId, this.now())) {
+      this.stuckInboxes();
+      return;
+    }
     if ((note === WAKE_TURN_ERRORS || !this.batch.wasRearmed(token)) && recipient !== "cos" && this.agentByAddress("cos")) {
       const recovery = note === WAKE_TURN_ERRORS
         ? "The wake can resume when the thread recovers or new high-priority mail arrives."
@@ -1950,9 +2002,14 @@ export class Engine {
     this.ports.changed();
   }
 
+  private quietWorker(a: Agent): boolean {
+    return a.role === "thread" && (a.status === "stopped" || this.finishedInbox(a) !== null);
+  }
+
   private stuckCheckedAt = 0;
 
   private stuckInboxes(): void {
+    this.closeFinishedInboxes();
     const now = this.now();
     const cos = this.liveAt("cos");
     const triage = cos && cos.status !== "stopped" ? cos : null;
@@ -2019,7 +2076,7 @@ export class Engine {
 
   private stuckNow(address: string, since: number, now: number, triage: boolean): boolean {
     const a = this.liveAt(address);
-    if (!a || BUSY_STATUSES.has(a.status) || (a.project && this.project(a.project)?.heldAt)) return false;
+    if (!a || BUSY_STATUSES.has(a.status) || (a.project && this.project(a.project)?.heldAt) || this.quietWorker(a)) return false;
     if ((address === "cos" || !triage) && this.batch.wakeFailing(address, a.threadId, now)) return true;
     const hour = now - STUCK_MS;
     return since <= hour && (this.batch.lastRead(address) ?? 0) <= hour && this.statusSince(a) <= hour;
@@ -2039,7 +2096,7 @@ export class Engine {
         this.batch.dropped(current.id);
       }
       if (current && current.state !== "closed") {
-        this.closeItems(`id = ?`, [current.id], null, triage ? "every listed inbox reads its mail again" : "no CoS to act on it: the owner has these inboxes");
+        this.closeItems(`id = ?`, [current.id], null, triage ? "no listed inbox still needs attention" : "no CoS to act on it: the owner has these inboxes");
       }
       return;
     }
@@ -2309,7 +2366,7 @@ export class Engine {
     });
   }
 
-  private deadCloseNotices(letters: Item[], by: string, reason: string, hourly = false): void {
+  private deadCloseNotices(letters: Item[], by: string, reason: string, mode: "manual" | "retired" | "finished" = "manual"): void {
     const groups = new Map<string, Item[]>();
     for (const it of letters) {
       const group = groups.get(it.sender);
@@ -2318,18 +2375,22 @@ export class Engine {
     }
     for (const [recipient, group] of groups) {
       if (!this.liveAt(recipient)) continue;
-      const titles = group.slice(0, 3).map((it) => {
-        const title = this.importPreview(it.id, 100) ?? it.body.replace(/\s+/g, " ").trim().slice(0, 100);
-        return `- ${it.id} to ${it.recipient}: ${JSON.stringify(title || it.kind)}`;
-      });
-      const actionable = hourly && group.some((it) => {
+      const sample = group.slice(0, 3);
+      const actionable = mode !== "manual" && group.some((it) => {
         const entry = this.db.prepare(`SELECT severity, needs_reply FROM inbox_entries WHERE item_id = ?`).get(it.id) as
           { severity: string; needs_reply: number } | undefined;
         return entry ? entry.severity === "ACTION" || entry.needs_reply === 1
           : it.needsAck || it.kind === "alarm" || it.kind === "decision.new";
       });
+      const titles = mode === "finished" ? [] : sample.map((it) => {
+        const title = this.importPreview(it.id, 100) ?? it.body.replace(/\s+/g, " ").trim().slice(0, 100);
+        return `- ${it.id} to ${it.recipient}: ${JSON.stringify(title || it.kind)}`;
+      });
+      const body = mode === "finished"
+        ? `${group.length} of your letters to ${group[0]!.recipient} closed because ${reason} (${sample.map((it) => it.id).join(", ")}${group.length > sample.length ? ", …" : ""}).`
+        : `${group.length} of your letters closed: ${reason}.\n${titles.join("\n")}`;
       this.put({
-        recipient, sender: by, kind: "notice", body: `${group.length} of your letters closed: ${reason}.\n${titles.join("\n")}`,
+        recipient, sender: by, kind: "notice", body,
         key: `${DEAD_CLOSE_NOTICE}batch:${hex(6)}`, needsAck: false, policy: { severity: actionable ? "ACTION" : "INFO" },
       });
     }
@@ -2366,7 +2427,7 @@ export class Engine {
       const retired = this.db.prepare(`SELECT * FROM items WHERE state = 'closed' AND outcome = 'superseded' AND note = ?
         AND dead_seq > ? ORDER BY dead_seq`).all(RETIRED_THREAD_CLOSE, this.cursor("dlq.retired_seq") ?? 0) as ItemRow[];
       if (retired.length) {
-        this.deadCloseNotices(retired.map(toItem), "orchestrator", "their recipient threads retired", true);
+        this.deadCloseNotices(retired.map(toItem), "orchestrator", "their recipient threads retired", "retired");
         this.setCursor("dlq.retired_seq", retired.at(-1)!.dead_seq!);
         this.ports.changed();
       }
