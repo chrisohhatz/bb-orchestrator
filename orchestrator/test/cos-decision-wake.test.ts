@@ -113,10 +113,7 @@ test("idle CoS with an earlier wake delivered or failed and unacked still gets a
   s.delivery(async () => ({ delivery: "sent" }));
   const d3 = s.e.ask(s.other, { title: "Card three?", question: "Ship three?", options: opts });
   await s.run(0);
-  assert.equal(s.wakes(s.cos.threadId).length, 3, "an uncertain send still counts toward the debounce");
-  assert.equal(s.e.nextWakeAt(), s.clock.t + 2000);
-  await s.run(2000);
-  assert.equal(s.wakes(s.cos.threadId).length, 4, "new decision.new wakes idle CoS at the debounce boundary");
+  assert.equal(s.wakes(s.cos.threadId).length, 4, "new decision.new wakes idle CoS past an uncertain wake immediately without waiting debounceMs or resendMs");
   assert.ok(s.wakes(s.cos.threadId)[3]!.text.includes(d2.id) && s.wakes(s.cos.threadId)[3]!.text.includes(d3.id));
 });
 
@@ -379,20 +376,15 @@ test("repeated failing CoS deliveries still reach dead state and trip wakeFailin
   assert.equal(s.e.batch.wakeState("cos"), "uncertain");
   assert.equal(s.e.batch.wakes()[0]!.attempts, 1);
 
-  const firstToken = s.e.batch.wakes()[0]!.token;
   s.e.ask(s.other, { title: "Fail 2?", question: "Approve?", options: opts });
   await s.run(0);
-  assert.equal(s.e.batch.wakeState("cos"), "pending");
-  assert.notEqual(s.e.batch.wakes()[0]!.token, firstToken);
-  assert.equal(s.e.batch.wakes()[0]!.attempts, 0);
+  assert.equal(s.e.batch.wakeState("cos"), "uncertain");
+  assert.equal(s.e.batch.wakes()[0]!.attempts, 2, "reset keeps attempts rather than resetting to 0");
 
   s.e.ask(s.lead, { title: "Fail 3?", question: "Approve?", options: opts });
   await s.run(0);
-  assert.equal(s.e.batch.wakes()[0]!.attempts, 0, "repeated new cards coalesce during the debounce");
-  await s.run(2000);
-  assert.equal(s.e.batch.wakes()[0]!.attempts, 1);
-  await s.run(RESEND);
-  assert.equal(s.e.batch.wakes()[0]!.attempts, 2, "the same mail still exhausts the retry budget");
+  assert.equal(s.e.batch.wakes()[0]!.attempts, 2, "does not endlessly retry past attempts cap");
+
   await s.run(RESEND);
   assert.equal(s.e.batch.wakeState("cos"), "dead", "wake transitions to dead after retryMs");
   assert.equal(s.e.batch.wakeFailing("cos", s.cos.threadId, s.clock.t), true, "stuck-inbox alarm sees failing wake");

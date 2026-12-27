@@ -1742,7 +1742,7 @@ export class Engine {
   /** When the wake timer must next flush (batched inbox): a pending wake or an unread deadline still to come, or null. */
   nextWakeAt(): number | null {
     if (this.closed) return null;
-    return this.batch.nextDue(this.now(), (itemId) => this.importPaused(itemId), (recipient) => this.steerAt(recipient), this.steerCheckedAt);
+    return this.batch.nextDue(this.now(), (itemId) => this.importPaused(itemId), (recipient) => this.steerAt(recipient), this.steerCheckedAt, undefined, this.settings.inboxDebounceMs);
   }
 
   /** The end of the window the last flush's passes checked for crossed nudge thresholds. */
@@ -1794,7 +1794,7 @@ export class Engine {
         await pass();
         if (this.closed) return;
         const now = this.now();
-        crossed = this.batch.cameDue(since, now, paused, (recipient) => this.steerAt(recipient));
+        crossed = this.batch.cameDue(since, now, paused, (recipient) => this.steerAt(recipient), undefined, this.settings.inboxDebounceMs);
         this.steerCheckedAt = now;
         if (!crossed) break;
         since = now;
