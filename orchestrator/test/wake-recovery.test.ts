@@ -329,6 +329,10 @@ test("a stopped thread never makes the notice, and a genuinely stuck idle thread
   assert.doesNotMatch(s.stuckCosNotices()[0]!.body, new RegExp(ended.address));
   assert.equal(s.item(restartable.id)?.state, "pending");
   assert.match(s.item(finished.id)?.note ?? "", /task.*dropped/);
+  const droppedReceipt = s.e.items().find((item) => item.recipient === finished.sender && item.kind === "notice" && item.body.includes(finished.id));
+  assert.ok(droppedReceipt);
+  assert.match(droppedReceipt.body, /task.*dropped/);
+  assert.ok(!droppedReceipt.body.includes(finished.body), "the sender notice omits the dropped task mail's text");
   assert.equal(s.stuckCards().length, 0);
   s.e.setStatus(s.cos.threadId, "archived");
   s.tick();
@@ -374,6 +378,12 @@ test("a removed-worktree error and a done task close the existing notice and stu
   s.tick();
   assert.match(s.item(goneMail.id)?.note ?? "", /worktree.*removed/);
   assert.match(s.item(doneMail.id)?.note ?? "", /task.*done/);
+  for (const [mail, reason] of [[goneMail, /worktree.*removed/], [doneMail, /task.*done/]] as const) {
+    const receipt = s.e.items().find((item) => item.recipient === mail.sender && item.kind === "notice" && item.body.includes(mail.id));
+    assert.ok(receipt);
+    assert.match(receipt.body, reason);
+    assert.ok(!receipt.body.includes(mail.body), "the sender notice omits the closed mail's text");
+  }
   assert.deepEqual(s.stuckCards().map((d) => d.ask!.question), []);
   assert.equal(s.openNotices().length, 0);
 });

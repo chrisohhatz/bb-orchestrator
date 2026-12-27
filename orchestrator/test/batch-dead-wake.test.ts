@@ -137,6 +137,9 @@ test("mail to an archived worker closes with an audit reason and a sender notice
     const closed = items.find((item) => item.id === mail.id);
     assert.equal(closed?.state, "closed");
     assert.match(closed?.note ?? "", /archived/);
+    const receipt = items.find((item) => item.recipient === mail.sender && item.kind === "notice" && item.body.includes(mail.id));
+    assert.ok(receipt);
+    assert.ok(!receipt.body.includes(mail.body), "the sender notice omits the archived mail's text");
   }
   for (const [sender, mail] of [[s.lead, m], [s.cos, other]] as const) {
     const notices = items.filter((i) => i.recipient === sender.address && i.body.includes(mail.id));

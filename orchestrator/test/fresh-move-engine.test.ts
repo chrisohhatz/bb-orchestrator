@@ -55,6 +55,7 @@ test("the successor takes the lead's address and its unread mail; the next wake 
   assert.equal(s.e.items().filter((i) => i.state === "dead").length, 0, "its mail is kept, not dead-lettered");
   await s.tick();
   assert.ok(wokeAt(s.woke, "T-lead2", "unread before the move"), "the wake carries it to the new thread");
+  assert.match(s.e.batch.read(succ).text, /unread before the move/, "the successor reads the mail the old holder never read");
   assert.ok(!s.woke.some((w) => w.threadId === "T-lead"), "nothing goes to the old thread");
   assert.deepEqual(s.e.batch.queuedOn("T-lead"), ["q-1"], "the queued wake is named for the server to remove from bb");
   s.e.batch.dispatched("q-1");
