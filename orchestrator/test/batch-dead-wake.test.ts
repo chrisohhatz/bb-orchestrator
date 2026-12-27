@@ -170,8 +170,11 @@ test("a replacement holder never inherits the old holder's dead wake: its own ma
   assert.equal(s.e.batch.read(next).count, 1);
 });
 
-for (const state of ["sent", "sending", "uncertain", "dead"] as const) {
-  test(`fresh high mail replaces an exhausted ${state} wake for the same worker`, async () => {
+for (const [state, attempts, acknowledged] of [
+  ["sent", 2, false], ["sending", 2, false], ["uncertain", 2, false], ["dead", 2, false], ["sending", 1, true],
+] as const) {
+  const oldWake = acknowledged ? "a sending wake whose covered mail was acknowledged" : `an exhausted ${state} wake`;
+  test(`fresh high mail replaces ${oldWake} for the same worker`, async () => {
     const s = setup();
     const worker = s.e.register("T-pr-zero-54", "thread", "demo", s.lead.threadId, null, 54);
     s.e.setStatus(worker.threadId, "idle");
@@ -179,10 +182,16 @@ for (const state of ["sent", "sending", "uncertain", "dead"] as const) {
     await s.e.flush();
     const wake = () => s.e.batch.wakes().find((w) => w.recipient === worker.address)!;
     const old = wake();
-    s.db.prepare("UPDATE inbox_wakes SET state=?, attempts=2, last_at=?, note=? WHERE recipient=?")
-      .run(state, s.clock.t, state === "dead" ? "thread errors when woken" : null, worker.address);
+    s.db.prepare("UPDATE inbox_wakes SET state=?, attempts=?, last_at=?, note=? WHERE recipient=?")
+      .run(state, attempts, s.clock.t, state === "dead" ? "thread errors when woken" : null, worker.address);
+    if (acknowledged) {
+      s.e.batch.ack(worker, s.e.batch.read(worker).cursor!);
+      assert.equal(wake().state, "sending");
+      s.e.setStatus(worker.threadId, "active");
+    }
     if (state === "dead") s.e.setStatus(worker.threadId, "error");
     s.clock.t += 11_000;
+    if (acknowledged) s.e.setStatus(worker.threadId, "idle");
     s.e.send(s.lead, worker.address, "new needs-reply mail", null, null, { severity: "ACTION", needsReply: true });
     await s.e.flush();
     assert.notEqual(wake().token, old.token, "new mail gets a fresh token");

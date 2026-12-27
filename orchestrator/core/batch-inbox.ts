@@ -813,6 +813,8 @@ export class BatchInbox {
 
   private canReplaceWake(wake: Wake, threadId: string): boolean {
     if (wake.state === "dead") return true;
+    if (wake.state === "sending" && !this.inflight.has(wake.recipient) && !this.db.prepare(`SELECT 1 FROM inbox_entries
+      WHERE recipient=? AND seq<=? AND acked_at IS NULL LIMIT 1`).get(wake.recipient, wake.through_seq)) return true;
     if (wake.attempts < 2 || !["sent", "sending", "uncertain"].includes(wake.state)) return false;
     return !this.db.prepare(`SELECT 1 FROM inbox_wake_log
       WHERE recipient=? AND thread_id=? AND token=? AND delivery IN ('sent','dispatched','queued') LIMIT 1`)
