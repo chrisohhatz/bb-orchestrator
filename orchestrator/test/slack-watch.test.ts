@@ -78,7 +78,8 @@ function fixture(recheckMs?: number, timings: { stepTimeoutMs?: number; disposeW
   const calls: { method: string; params: URLSearchParams }[] = [],
     beats: string[] = [],
     audit: string[] = [],
-    alerts: string[] = [];
+    alerts: string[] = [],
+    staleAlerts: string[] = [];
   // Everything the watcher or the inbox engine logs, to prove no token ever reaches a log line.
   const logs: string[] = [];
   let newIdentity = { team_id: "T1", user_id: "U1", bot_id: "B1" };
@@ -86,6 +87,7 @@ function fixture(recheckMs?: number, timings: { stepTimeoutMs?: number; disposeW
   let history: any[] = [{ ts: "1.000001", thread_ts: "1.000001", reply_count: 1, text: "old root" }];
   let replies: any[] = [];
   let failure: string | null = null;
+  let retryAfter = 123;
   let historyHold: (() => Promise<Response>) | null = null;
   const fetcher: typeof fetch = async (url, init) => {
     assert.equal(init?.method ?? "GET", "GET");
@@ -99,7 +101,7 @@ function fixture(recheckMs?: number, timings: { stepTimeoutMs?: number; disposeW
       return hold();
     }
     if (failure === "network") throw new Error("xoxb-secret in upstream error");
-    if (failure === "rate") return new Response("secret", { status: 429, headers: { "retry-after": "123" } });
+    if (failure === "rate") return new Response("secret", { status: 429, headers: { "retry-after": String(retryAfter) } });
     if (failure) return new Response(JSON.stringify({ ok: false, error: failure }));
     const result =
       method === "auth.test"
@@ -160,6 +162,7 @@ function fixture(recheckMs?: number, timings: { stepTimeoutMs?: number; disposeW
     },
     audit: (s: string) => audit.push(s),
     alertOverdue: (profile: string) => alerts.push(profile),
+    alertStale: (profile: string) => staleAlerts.push(profile),
   };
   const watcher = registerSlackWatch(bb, deps);
   const config = join(dir, "config.json");
@@ -186,6 +189,7 @@ function fixture(recheckMs?: number, timings: { stepTimeoutMs?: number; disposeW
     beats,
     audit,
     alerts,
+    staleAlerts,
     logs,
     authHeaders,
     deps,
@@ -206,8 +210,9 @@ function fixture(recheckMs?: number, timings: { stepTimeoutMs?: number; disposeW
     replies: (v: any[]) => {
       replies = v;
     },
-    failure: (v: string | null) => {
+    failure: (v: string | null, seconds = 123) => {
       failure = v;
+      retryAfter = seconds;
     },
     holdNextHistory: () => {
       let started!: () => void;
@@ -779,6 +784,85 @@ test("an overdue watcher logs and reports its status while the step is held", { 
     assert.equal(f.beats.length, 0);
   } finally {
     await held.close();
+  }
+});
+
+test("a watcher with repeated step timeouts alarms once until a good read", { timeout: 45000 }, async () => {
+  const f = fixture(undefined, { stepTimeoutMs: 40, overdueCheckMs: 20 });
+  const stop = new AbortController();
+  assert.equal((await f.setup()).exitCode, 0);
+  f.advance(4 * 60_000);
+  assert.equal((await f.cli(["resume", "alice"])).exitCode, 0);
+  const first = f.holdNextHistory();
+  const service = f.start(stop.signal);
+  const timeout = async (read: typeof first) => {
+    assert.equal(await within(read.entered.then(() => true), 2500), true);
+    assert.equal((await within(f.cli(["routes", "alice"]), 1000))?.exitCode, 0);
+    assert.equal(f.store.get("alice").error, "Watcher step timed out");
+    assert.equal(f.store.get("alice").nextAt, f.deps.now() + 60_000);
+    read.release(Response.json({ ok: true, messages: [] }));
+  };
+  const check = () => new Promise<void>((resolve) => setTimeout(resolve, 90));
+  try {
+    await timeout(first);
+    assert.deepEqual(f.staleAlerts, [], "a profile set up long ago gets its grace period on enable");
+    for (let minute = 1; minute <= 16; minute++) {
+      const read = f.holdNextHistory();
+      f.advance(60_000);
+      await timeout(read);
+      if (minute === 15) assert.deepEqual(f.staleAlerts, [], "exactly 15 minutes is within the grace period");
+    }
+    await check();
+    assert.deepEqual(f.staleAlerts, ["alice"], "future retries must not hide sixteen minutes without progress");
+    assert.deepEqual(f.alerts, [], "refreshing nextAt still prevents the separate overdue alarm");
+    assert.deepEqual(f.logs.filter((line) => line.includes("is stale")), ["Slack watcher alice is stale"]);
+
+    const good = f.holdNextHistory();
+    f.advance(60_000);
+    assert.equal(await within(good.entered.then(() => true), 2500), true);
+    good.release(Response.json({ ok: true, messages: [{ ts: "1.000001", reply_count: 1 }] }));
+    assert.equal((await within(f.cli(["routes", "alice"]), 1000))?.exitCode, 0);
+    assert.equal(f.store.get("alice").scans.C123!.lastRead, f.deps.now());
+    assert.equal(f.store.get("alice").scans.C123!.heartbeat, null);
+    await check();
+    assert.deepEqual(f.staleAlerts, ["alice"]);
+
+    f.advance(16 * 60_000);
+    await check();
+    await check();
+    assert.deepEqual(f.staleAlerts, ["alice", "alice"], "a new stale episode alarms after the successful read");
+    assert.deepEqual(f.alerts, ["alice"], "the distinct overdue alarm also latches through this episode");
+  } finally {
+    stop.abort();
+    await service;
+    await f.close();
+  }
+});
+
+test("a twenty-minute Slack rate-limit wait raises only one stale alarm", { timeout: 5000 }, async () => {
+  const f = fixture(undefined, { overdueCheckMs: 20 });
+  const stop = new AbortController();
+  assert.equal((await f.setup()).exitCode, 0);
+  assert.equal((await f.cli(["resume", "alice"])).exitCode, 0);
+  f.failure("rate", 20 * 60);
+  const service = f.start(stop.signal);
+  const check = () => new Promise<void>((resolve) => setTimeout(resolve, 90));
+  try {
+    await check();
+    assert.equal(f.store.get("alice").nextAt, f.deps.now() + 20 * 60_000);
+    assert.deepEqual(f.staleAlerts, []);
+    f.advance(16 * 60_000);
+    await check();
+    assert.deepEqual(f.staleAlerts, ["alice"], "rate-limit backoff must not hide stale progress");
+    f.advance(3 * 60_000);
+    await check();
+    assert.deepEqual(f.staleAlerts, ["alice"]);
+    assert.deepEqual(f.alerts, []);
+    assert.deepEqual(f.logs.filter((line) => line.includes("is stale")), ["Slack watcher alice is stale"]);
+  } finally {
+    stop.abort();
+    await service;
+    await f.close();
   }
 });
 

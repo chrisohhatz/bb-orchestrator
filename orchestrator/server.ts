@@ -537,6 +537,7 @@ export default async function plugin(bb: BbPluginApi) {
     importMail: mail => { const item = engine.importMail(mail); void flush(); return item; },
     heartbeat: (source, everyMs) => multiplayer.heartbeat(source, everyMs),
     alertOverdue: profile => engine.boardAdd("alarm", "orchestrator", null, `Slack watcher ${profile} is overdue`, "The watcher is more than five minutes past its next read.", null),
+    alertStale: profile => engine.boardAdd("alarm", "orchestrator", null, `Slack watcher ${profile} is stale`, "The watcher has gone more than 15 minutes without a successful read or heartbeat.", null),
     audit: action => { engine.boardAdd("notice", "orchestrator", null, `CLI: ${action}`, "Operator changed a Slack watcher. Credentials and arguments are omitted.", null); },
   });
   const PN = "push-notifications";

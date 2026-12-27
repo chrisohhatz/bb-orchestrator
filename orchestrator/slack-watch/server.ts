@@ -17,6 +17,7 @@ export interface ServerDeps extends Omit<WatchDeps, "client"> {
   fetch?: typeof fetch;
   audit: (action: string) => void;
   alertOverdue?: (profile: string) => void;
+  alertStale?: (profile: string) => void;
   recheckMs?: number;
   stepTimeoutMs?: number;
   disposeWaitMs?: number;
@@ -26,7 +27,10 @@ const STEP_TIMEOUT_MS = 60_000;
 const STEP_RETRY_MS = 60_000;
 const DISPOSE_WAIT_MS = 4_000;
 const OVERDUE_MS = 5 * 60_000;
+const STALE_MS = 15 * 60_000;
 const OVERDUE_CHECK_MS = 60_000;
+
+type WatchProfile = Profile & { enabledAt?: number };
 
 function overdueSince(p: Profile, at: number): number | null {
   if (p.config.paused || !p.config.channels.length) return null;
@@ -118,11 +122,30 @@ export function registerSlackWatch(bb: BbPluginApi, deps: ServerDeps) {
   const client = (name: string) => new SlackClient(credentials.read(name), deps.fetch);
   const runner = new WatchRunner(store, { ...deps, client });
   const overdueProfiles = new Set<string>();
+  const progressByProfile = new Map<string, { since: number; staleAlerted: boolean }>();
   let overdueTimer: ReturnType<typeof setInterval> | null = null;
   const checkOverdue = () => {
     try {
-      const overdue = new Set(store.all().filter((p) => overdueSince(p, now()) !== null).map((p) => p.config.profile));
-      for (const name of overdueProfiles) if (!overdue.has(name)) overdueProfiles.delete(name);
+      const profiles: WatchProfile[] = store.all();
+      const at = now();
+      const overdue = new Set(profiles.filter((p) => overdueSince(p, at) !== null).map((p) => p.config.profile));
+      const stale = new Set<string>();
+      for (const p of profiles) {
+        const name = p.config.profile;
+        if (p.config.paused || !p.config.channels.length) continue;
+        const previous = progressByProfile.get(name);
+        const lastSuccess = Math.max(0, ...Object.values(p.scans).map((s) => Math.max(s.lastRead ?? 0, s.heartbeat ?? 0)));
+        const since = lastSuccess || (p.enabledAt ?? previous?.since ?? at);
+        const progress = previous?.since === since ? previous : { since, staleAlerted: false };
+        progressByProfile.set(name, progress);
+        if (at - since <= STALE_MS) continue;
+        stale.add(name);
+        if (progress.staleAlerted) continue;
+        progress.staleAlerted = true;
+        bb.log.warn(`Slack watcher ${name} is stale`);
+        deps.alertStale?.(name);
+      }
+      for (const name of overdueProfiles) if (!overdue.has(name) && !stale.has(name)) overdueProfiles.delete(name);
       for (const name of overdue) {
         if (overdueProfiles.has(name)) continue;
         overdueProfiles.add(name);
@@ -325,11 +348,12 @@ export function registerSlackWatch(bb: BbPluginApi, deps: ServerDeps) {
         run: ({ positionals: p }, ctx) =>
           guard(
             async (signal) => {
-              const s = store.get(profileName.parse(p.profile));
+              const s: WatchProfile = store.get(profileName.parse(p.profile));
               if (!s.config.channels.length) throw new OperatorError("Add at least one channel first");
               const result = await probe(client(p.profile), s.config.channels, signal);
               if (!sameIdentity(result.identity, s.identity)) throw new OperatorError("Bot identity differs from setup");
               signal.throwIfAborted();
+              if (s.config.paused) s.enabledAt = now();
               s.config.paused = false;
               s.error = null;
               s.nextAt = 0;
