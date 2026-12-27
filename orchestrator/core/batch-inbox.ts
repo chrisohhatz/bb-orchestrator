@@ -83,6 +83,8 @@ export const inboxToolResult = (text: string) => ({ content: [{ type: "text" as 
 export const inboxResponseBytes = (text: string) => Buffer.byteLength(JSON.stringify(inboxToolResult(text)));
 
 const ACTIONABLE_SINCE = `MAX(COALESCE(e.arrived_at,i.created_at), COALESCE(e.due_at,0))`;
+const afterCutoff = (arrivedAt: number | null, cutoff: number | null | undefined) =>
+  cutoff === undefined || (cutoff !== null && (arrivedAt === null || arrivedAt > cutoff));
 const token = () => randomBytes(16).toString("hex");
 export const WAKE_DIGEST_CAP = 16_000;
 /** Max UTF-8 bytes of visible owner text attached to a wake so a huge paste never makes bb reject the send. */
@@ -883,7 +885,7 @@ export class BatchInbox {
     return !!this.db.prepare(`SELECT 1 FROM inbox_wake_rearms WHERE token=?`).get(token);
   }
 
-  private actionable(now: number, address?: string, lowWindowMs = this.lowWindowMs(), unseenOnly = false): { recipient: string; item_id: string; seq: number; since: number }[] {
+  private actionable(now: number, address?: string, lowWindowMs = this.lowWindowMs(), unseenOnly = false): { recipient: string; item_id: string; seq: number; since: number; arrived_at: number | null }[] {
     const { isLowExpr, isHighExpr } = this.lowKindSql();
     const lowCutoff = now - lowWindowMs;
     const lowClause = lowWindowMs > 0 ? ` OR (${isLowExpr} AND e.cos_lead_copy=0 AND e.due_at IS NULL AND COALESCE(e.arrived_at,i.created_at)<=?)` : "";
@@ -897,18 +899,21 @@ export class BatchInbox {
     if (address !== undefined) params.push(address);
     return this.db
       .prepare(
-        `SELECT e.recipient, e.item_id, e.seq, ${sinceExpr} AS since FROM inbox_entries e JOIN items i ON i.id=e.item_id
+        `SELECT e.recipient, e.item_id, e.seq, e.arrived_at, ${sinceExpr} AS since FROM inbox_entries e JOIN items i ON i.id=e.item_id
       WHERE e.acked_at IS NULL AND i.kind!='copy' AND (e.needs_reply=1 OR (${isHighExpr} AND (e.due_at IS NULL OR e.due_at<=?)) OR (e.due_at IS NOT NULL AND e.due_at<=?)${lowClause})
       ${unseenOnly ? "AND NOT EXISTS (SELECT 1 FROM inbox_seen s JOIN agents a ON a.thread_id=s.thread_id AND a.retired_at IS NULL WHERE s.recipient=e.recipient AND s.through_seq>=e.seq)" : ""}
       ${address === undefined ? "" : "AND e.recipient=?"} ORDER BY e.seq`,
       )
-      .all(...params) as { recipient: string; item_id: string; seq: number; since: number }[];
+      .all(...params) as { recipient: string; item_id: string; seq: number; since: number; arrived_at: number | null }[];
   }
 
-  waiting(now: number, paused: (itemId: string) => boolean): Map<string, { since: number; sequences: Set<number> }> {
+  waiting(now: number, paused: (itemId: string) => boolean, cutoffFor?: (recipient: string) => number | null | undefined): Map<string, { since: number; sequences: Set<number> }> {
     const out = new Map<string, { since: number; sequences: Set<number> }>();
+    const cutoffs = new Map<string, number | null | undefined>();
     for (const r of this.actionable(now, undefined, this.lowWindowMs(), true)) {
       if (paused(r.item_id)) continue;
+      if (!cutoffs.has(r.recipient)) cutoffs.set(r.recipient, cutoffFor?.(r.recipient));
+      if (!afterCutoff(r.arrived_at, cutoffs.get(r.recipient))) continue;
       const cur = out.get(r.recipient);
       if (cur) {
         cur.since = Math.min(cur.since, r.since);
@@ -925,8 +930,8 @@ export class BatchInbox {
   }
 
   /** Whether the recipient's wake is dead, or was re-armed for this holder's thread in the window and nothing has been read since. */
-  wakeFailing(address: string, threadId: string, now: number): boolean {
-    const unseen = this.actionable(now, address, this.lowWindowMs(), true);
+  wakeFailing(address: string, threadId: string, now: number, cutoff?: number | null): boolean {
+    const unseen = this.actionable(now, address, this.lowWindowMs(), true).filter((r) => afterCutoff(r.arrived_at, cutoff));
     if (!unseen.length) return false;
     const dead = this.db.prepare(`SELECT through_seq FROM inbox_wakes WHERE recipient=? AND state='dead'`).get(address) as { through_seq: number } | undefined;
     if (dead && unseen.some((r) => r.seq <= dead.through_seq)) return true;
@@ -1333,7 +1338,7 @@ export class BatchInbox {
     owner?: string;
     agent(address: string): Agent | null;
     held(a: Agent): boolean;
-    canRemind?(a: Agent): boolean;
+    reminderCutoff?(a: Agent): number | null | undefined;
     /** bare: the wake without its digest, for a recipient bb will queue it behind (a turn under way) */
     deliver(a: Agent, text: string, token: string, bare: string, meta?: WakeMeta): Promise<DeliverResult>;
     /** One line into a running turn (steer-if-active). */
@@ -1365,7 +1370,7 @@ export class BatchInbox {
     // only imported mail can be paused
     const rows = this.db
       .prepare(
-        `SELECT e.recipient, e.item_id, e.seq, e.severity, e.needs_reply, e.wake_kind, e.due_at, COALESCE(e.arrived_at, 0) AS arrived_at, e.cos_lead_copy, i.kind, i.state AS item_state, x.item_id IS NOT NULL AS ext,
+        `SELECT e.recipient, e.item_id, e.seq, e.severity, e.needs_reply, e.wake_kind, e.due_at, e.arrived_at, e.cos_lead_copy, i.kind, i.state AS item_state, x.item_id IS NOT NULL AS ext,
            i.needs_ack, e.reminded_seq, s.through_seq AS seen_through
          FROM inbox_entries e LEFT JOIN external_mail x ON x.item_id=e.item_id LEFT JOIN items i ON i.id=e.item_id
          LEFT JOIN agents a ON a.address=e.recipient AND a.retired_at IS NULL
@@ -1380,7 +1385,7 @@ export class BatchInbox {
       needs_reply: number;
       wake_kind: string;
       due_at: number | null;
-      arrived_at: number;
+      arrived_at: number | null;
       cos_lead_copy: number;
       kind: string;
       item_state: string;
@@ -1389,12 +1394,13 @@ export class BatchInbox {
       reminded_seq: number | null;
       seen_through: number | null;
     }[];
-    const perRecipient = new Map<string, { maxHighSeq: number; oldestLowDue: number | null; maxSeq: number; maxCosDecisionSeq: number | null; reminders: number[] }>();
+    const perRecipient = new Map<string, { maxHighSeq: number; oldestLowDue: number | null; maxSeq: number; maxCosDecisionSeq: number | null; reminders: { seq: number; arrivedAt: number | null }[] }>();
     for (const r of rows) {
       if (r.ext && o.paused?.(r.item_id)) continue;
       const tier = this.tierOf(r.wake_kind, rules);
       const highDue = r.needs_reply === 1 || (r.due_at !== null && r.due_at <= now) || (tier === "high" && (r.due_at === null || r.severity !== "INFO"));
-      const lowDue = tier === "low" && r.cos_lead_copy === 0 && r.due_at === null && windowMs > 0 && r.arrived_at + windowMs <= now;
+      const lowAt = (r.arrived_at ?? 0) + windowMs;
+      const lowDue = tier === "low" && r.cos_lead_copy === 0 && r.due_at === null && windowMs > 0 && lowAt <= now;
       const needsReminder = r.item_state !== "closed" && (highDue || r.needs_ack === 1)
         && r.seq <= (r.seen_through ?? 0) && r.reminded_seq !== r.seq;
       if (!highDue && !lowDue && !needsReminder) continue;
@@ -1405,11 +1411,11 @@ export class BatchInbox {
       }
       if (r.seq > rec.maxSeq) rec.maxSeq = r.seq;
       if (highDue) rec.maxHighSeq = r.seq;
-      if (needsReminder) rec.reminders.push(r.seq);
+      if (needsReminder) rec.reminders.push({ seq: r.seq, arrivedAt: r.arrived_at });
       if (r.recipient === "cos" && r.kind === "decision.new" && r.item_state !== "closed") {
         if (rec.maxCosDecisionSeq === null || r.seq > rec.maxCosDecisionSeq) rec.maxCosDecisionSeq = r.seq;
       }
-      if (lowDue && (rec.oldestLowDue === null || r.arrived_at + windowMs < rec.oldestLowDue)) rec.oldestLowDue = r.arrived_at + windowMs;
+      if (lowDue && (rec.oldestLowDue === null || lowAt < rec.oldestLowDue)) rec.oldestLowDue = lowAt;
     }
     let hostOfflineChecks = 0;
     const minAgeMs = o.hostOffline?.minAgeMs ?? HOST_OFFLINE_MIN_AGE_MS;
@@ -1439,7 +1445,9 @@ export class BatchInbox {
         continue;
       }
       if (!["idle", "unknown", "error"].includes(a.status)) continue;
-      const remindersAllowed = rec.reminders.length > 0 && (o.canRemind?.(a) ?? true);
+      const cutoff = rec.reminders.length ? o.reminderCutoff?.(a) : undefined;
+      const eligibleReminders = rec.reminders.filter(({ arrivedAt }) => afterCutoff(arrivedAt, cutoff));
+      const remindersAllowed = eligibleReminders.length > 0;
       if (!remindersAllowed && rec.maxHighSeq === 0 && rec.oldestLowDue === null) continue;
       const seen = this.db.prepare(`SELECT through_seq,seen_at FROM inbox_seen WHERE recipient=? AND thread_id=?`)
         .get(recipient, a.threadId) as { through_seq: number; seen_at: number } | undefined;
@@ -1621,7 +1629,7 @@ export class BatchInbox {
       }
       if (w.state !== "pending" || (!rearmed && w.due_at > now)) continue;
       this.inflight.add(recipient);
-      const reminderSeqs = remindersAllowed ? rec.reminders.filter((seq) => seq <= w.through_seq && seq <= (seen?.through_seq ?? 0)) : [];
+      const reminderSeqs = eligibleReminders.map(({ seq }) => seq).filter((seq) => seq <= w.through_seq && seq <= (seen?.through_seq ?? 0));
       const reminders = reminderSeqs.length ? JSON.stringify(reminderSeqs) : null;
       // Persist before the async SDK boundary: crash recovery retries only this wake, never the messages.
       const claim = this.db

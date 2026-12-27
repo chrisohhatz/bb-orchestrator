@@ -1780,7 +1780,7 @@ export class Engine {
         owner: this.owner.name,
         agent: (address) => this.agentByAddress(address),
         held: (a) => this.fenced.has(a.threadId) || !!this.ports.compactBusy?.(a.threadId) || !!(a.project && this.project(a.project)?.heldAt),
-        canRemind: (a) => this.finishedInbox(a) === null,
+        reminderCutoff: (a) => this.finishedInbox(a)?.cutoff,
         deliver: (a, text, token, bare, meta) => this.ports.deliver(a.threadId, text, { id: `wake:${token}`, sender: "orchestrator", recipient: a.address, kind: "notice", body: bare, ...(meta ? { wake: meta } : {}) } as Item & { wake?: WakeMeta }),
         nudge: (a, text, token) => this.ports.deliver(a.threadId, text, { id: `nudge:${token}`, sender: "orchestrator", recipient: a.address, kind: "notice" } as Item),
         log: (text) => this.ports.log(text),
@@ -1929,25 +1929,27 @@ export class Engine {
     }
   }
 
-  private finishedInbox(a: Pick<Agent, "role" | "status" | "address" | "project" | "threadId">): string | null {
+  private finishedInbox(a: Pick<Agent, "role" | "status" | "address" | "project" | "threadId">): { reason: string; cutoff: number | null } | null {
     if (a.role !== "thread") return null;
-    if (a.status === "archived") return "its recipient thread was archived";
+    if (a.status === "archived") return { reason: "its recipient thread was archived", cutoff: null };
     if (BUSY_STATUSES.has(a.status)) return null;
-    if (a.status === "error" && this.batch.worktreeRemoved(a.address)) return "its recipient thread's worktree was removed";
-    const task = this.db.prepare(`SELECT COALESCE(scoping_tasks.id, tasks.id) AS id, COALESCE(scoping_tasks.state, tasks.state) AS state
+    if (a.status === "error" && this.batch.worktreeRemoved(a.address)) return { reason: "its recipient thread's worktree was removed", cutoff: null };
+    const task = this.db.prepare(`SELECT COALESCE(scoping_tasks.id, tasks.id) AS id, COALESCE(scoping_tasks.state, tasks.state) AS state,
+      CASE WHEN scoping_tasks.id IS NOT NULL THEN scoping_tasks.closed_at
+        WHEN tasks.state = 'shipped' THEN tasks.shipped_at WHEN tasks.state = 'dropped' THEN tasks.dropped_at END AS finished_at
       FROM spawns LEFT JOIN scoping_tasks ON scoping_tasks.id=spawns.scope_task AND scoping_tasks.project=?
       LEFT JOIN tasks ON tasks.id=spawns.task AND tasks.project=? WHERE spawns.thread_id=?`)
-      .get(a.project, a.project, a.threadId) as { id: string | null; state: string | null } | undefined;
-    if (task?.id && (task.state === "done" || task.state === "shipped" || task.state === "dropped"))
-      return `its recipient thread's task ${task.id} is ${task.state}`;
+      .get(a.project, a.project, a.threadId) as { id: string | null; state: string | null; finished_at: number | null } | undefined;
+    if (task?.id && task.finished_at !== null && (task.state === "done" || task.state === "shipped" || task.state === "dropped"))
+      return { reason: `its recipient thread's task ${task.id} is ${task.state}`, cutoff: task.finished_at };
     return null;
   }
 
-  private closeFinishedMail(address: string, reason: string): void {
+  private closeFinishedMail(address: string, reason: string, cutoff: number | null = null): void {
     const rows = this.db.prepare(`SELECT i.* FROM inbox_entries e JOIN items i ON i.id=e.item_id
-      WHERE e.recipient=? AND e.acked_at IS NULL AND i.state IN ('pending','delivered')
+      WHERE e.recipient=? AND e.acked_at IS NULL AND i.state IN ('pending','delivered') AND (? IS NULL OR e.arrived_at<=?)
       AND i.kind NOT IN ('owner.message','owner.cos') AND NOT EXISTS (SELECT 1 FROM external_mail x WHERE x.item_id=i.id)`)
-      .all(address) as ItemRow[];
+      .all(address, cutoff, cutoff) as ItemRow[];
     if (!rows.length) return;
     this.closeSupersededMail(rows, reason);
     this.deadCloseNotices(rows.filter((r) => r.send_key?.startsWith(DEAD_CLOSE_NOTICE) !== true).map(toItem), "orchestrator", reason, "finished");
@@ -1961,8 +1963,8 @@ export class Engine {
       .all() as Pick<Agent, "role" | "status" | "address" | "project" | "threadId">[];
     tx(this.db, () => {
       for (const a of rows) {
-        const reason = this.finishedInbox(a);
-        if (reason) this.closeFinishedMail(a.address, reason);
+        const finished = this.finishedInbox(a);
+        if (finished) this.closeFinishedMail(a.address, finished.reason, finished.cutoff);
       }
     });
   }
@@ -1988,7 +1990,8 @@ export class Engine {
 
   private wakeDead(recipient: string, note: string, token: string): void {
     const a = this.liveAt(recipient);
-    if (!a || this.quietWorker(a) || !this.batch.wakeFailing(recipient, a.threadId, this.now())) {
+    const cutoff = a ? this.finishedInbox(a)?.cutoff : undefined;
+    if (!a || this.quietWorker(a, cutoff) || !this.batch.wakeFailing(recipient, a.threadId, this.now(), cutoff)) {
       this.stuckInboxes();
       return;
     }
@@ -2003,8 +2006,8 @@ export class Engine {
     this.ports.changed();
   }
 
-  private quietWorker(a: Agent): boolean {
-    return a.role === "thread" && (a.status === "stopped" || this.finishedInbox(a) !== null);
+  private quietWorker(a: Agent, cutoff: number | null | undefined): boolean {
+    return a.role === "thread" && (a.status === "stopped" || cutoff === null);
   }
 
   private stuckCheckedAt = 0;
@@ -2014,7 +2017,10 @@ export class Engine {
     const now = this.now();
     const cos = this.liveAt("cos");
     const triage = cos && cos.status !== "stopped" ? cos : null;
-    const waiting = this.batch.waiting(now, (id) => this.importPaused(id));
+    const waiting = this.batch.waiting(now, (id) => this.importPaused(id), (address) => {
+      const a = this.liveAt(address);
+      return a ? this.finishedInbox(a)?.cutoff ?? undefined : undefined;
+    });
     const stuck = new Map([...waiting].filter(([address, unread]) => this.stuckNow(address, unread.since, now, !!triage)));
     tx(this.db, () => {
       const shown = new Map<string, Set<number>>();
@@ -2077,8 +2083,10 @@ export class Engine {
 
   private stuckNow(address: string, since: number, now: number, triage: boolean): boolean {
     const a = this.liveAt(address);
-    if (!a || BUSY_STATUSES.has(a.status) || (a.project && this.project(a.project)?.heldAt) || this.quietWorker(a)) return false;
-    if ((address === "cos" || !triage) && this.batch.wakeFailing(address, a.threadId, now)) return true;
+    if (!a || BUSY_STATUSES.has(a.status) || (a.project && this.project(a.project)?.heldAt)) return false;
+    const cutoff = this.finishedInbox(a)?.cutoff;
+    if (this.quietWorker(a, cutoff)) return false;
+    if ((address === "cos" || !triage) && this.batch.wakeFailing(address, a.threadId, now, cutoff)) return true;
     const hour = now - STUCK_MS;
     return since <= hour && (this.batch.lastRead(address) ?? 0) <= hour && this.statusSince(a) <= hour;
   }

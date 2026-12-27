@@ -5,6 +5,7 @@ import { Engine, STUCK_MS, type DeliverResult } from "../core/engine.ts";
 import { INBOX_READ_BUDGET, REARM_CAP, REARM_COOLDOWN_MS, REARM_WINDOW_MS } from "../core/batch-inbox.ts";
 import type { Item } from "../core/model.ts";
 import { DAY_MS, prune } from "../core/retention.ts";
+import { statusParams } from "../core/status.ts";
 
 const inboxResponseBytes = (text: string) => Buffer.byteLength(JSON.stringify({ content: [{ type: "text", text }] }));
 
@@ -386,6 +387,64 @@ test("a removed-worktree error and a done task close the existing notice and stu
   }
   assert.deepEqual(s.stuckCards().map((d) => d.ask!.question), []);
   assert.equal(s.openNotices().length, 0);
+  const followUp = s.e.send(s.lead, finished.address, "follow up on the completed scope", null, null, { severity: "ACTION" });
+  s.failFor.add(finished.threadId);
+  await s.kill(finished.address);
+  assert.equal(s.item(followUp.id)?.state, "pending");
+  assert.ok(s.e.items().some((i) => i.recipient === "cos" && i.body.includes(`${finished.address}'s inbox wake is dead`)));
+  s.clock.t += STUCK_MS;
+  s.tick();
+  assert.ok(s.openNotices().some((i) => i.body.includes(finished.address)));
+});
+
+test("shipping closes a previously arrived notice and wakes the thread for later ACTION mail", async () => {
+  const s = setup();
+  const worker = s.e.register("T-shipped", "thread", "demo", "T-lead");
+  const title = "Ship the fix";
+  const task = s.e.publishStatus(s.lead, statusParams.parse({ goal: title, steps: [{ title, state: "current" }] })).steps[0]!.id!;
+  s.e.boardTidy(s.cos, { action: "file", kind: "thread", ref: worker.address, task });
+  s.e.setStatus(worker.threadId, "idle");
+  const old = s.e["put"]({ recipient: worker.address, sender: s.lead.address, kind: "notice", body: "before shipping", needsAck: false });
+  s.e.publishStatus(s.lead, statusParams.parse({ goal: title, steps: [{ id: task, title, state: "done" }] }));
+  s.clock.t += 1;
+  const followUp = s.e.send(s.lead, worker.address, "check the Dev rows", null, null, { severity: "ACTION" });
+  await s.run(2);
+  assert.match(s.item(old.id)?.note ?? "", /task.*shipped/);
+  assert.match(s.wakesTo(worker.threadId)[0]?.text ?? "", new RegExp(followUp.id), "post-ship ACTION wakes the worker");
+  assert.doesNotMatch(s.wakesTo(worker.threadId)[0]!.text, new RegExp(old.id));
+  s.e.setStatus(worker.threadId, "active");
+  assert.match(s.e.batch.read(worker).text, new RegExp(followUp.id));
+  s.e.setStatus(worker.threadId, "idle");
+  await s.run(3);
+  assert.equal(s.wakesTo(worker.threadId).length, 2, "a post-ship read can still resurface once");
+});
+
+test("a reopened task uses its newest ship time and an undated ship preserves mail", async () => {
+  const s = setup();
+  const worker = s.e.register("T-reshipped", "thread", "demo", "T-lead");
+  const title = "Ship and revisit";
+  const publish = (state: "current" | "done", id?: string) =>
+    s.e.publishStatus(s.lead, statusParams.parse({ goal: title, steps: [{ id, title, state }] })).steps[0]!.id!;
+  const task = publish("current");
+  s.e.boardTidy(s.cos, { action: "file", kind: "thread", ref: worker.address, task });
+  s.e.setStatus(worker.threadId, "idle");
+  publish("done", task);
+  s.clock.t += 1;
+  const beforeReopen = s.e.send(s.lead, worker.address, "arrived before reopen", null, null, { severity: "ACTION" });
+  publish("current", task);
+  s.clock.t += 1;
+  publish("done", task);
+  s.clock.t += 1;
+  const afterReship = s.e.send(s.lead, worker.address, "arrived after reship", null, null, { severity: "ACTION" });
+  await s.run(2);
+  assert.match(s.item(beforeReopen.id)?.note ?? "", /task.*shipped/);
+  assert.match(s.wakesTo(worker.threadId)[0]?.text ?? "", new RegExp(afterReship.id), "mail after the newest ship wakes the worker");
+  s.e.ack(worker, afterReship.id, "done", null);
+  s.e.batch.ack(worker, s.e.batch.read(worker).cursor!);
+  s.db.prepare("UPDATE tasks SET shipped_at = NULL WHERE id = ?").run(task);
+  const undated = s.e.send(s.lead, worker.address, "legacy ship with no date", null, null, { severity: "ACTION" });
+  await s.run(2);
+  assert.match(s.wakesTo(worker.threadId).at(-1)?.text ?? "", new RegExp(undated.id), "an undated ship leaves mail deliverable");
 });
 
 test("an agent that reads part of its mail after its wake died is woken again for the rest at once", async () => {
