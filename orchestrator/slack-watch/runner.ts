@@ -60,6 +60,7 @@ export class WatchRunner {
     try {
       client = this.deps.client(name);
     } catch {
+      if (signal.aborted) return;
       p.error = "Credential storage unavailable";
       p.nextAt = this.now() + 60000;
       this.store.save(p);
@@ -93,7 +94,9 @@ export class WatchRunner {
             this.store.link(pending);
           }
           // Saved before import: an interrupted acceptance replays the identical envelope.
+          if (signal.aborted) return;
           this.deps.importMail(pending.mail);
+          if (signal.aborted) return;
           this.store.done(pending.key);
         } else {
           if (s.phase === "complete") {
@@ -106,6 +109,7 @@ export class WatchRunner {
           s.latest ??= stamp(this.now());
           const root = s.phase === "replies" ? (s.cursor ? s.root : this.store.nextRoot(name, route.id, s.root)) : null;
           if (s.phase === "replies" && !root) {
+            if (signal.aborted) return;
             this.deps.heartbeat(route.source, p.config.pollSeconds * 1000);
             s.heartbeat = this.now();
             s.phase = "complete";
@@ -115,6 +119,7 @@ export class WatchRunner {
             try {
               result = await client.page(route.id, root, s.cursor, s.latest, signal);
             } catch (e) {
+              if (signal.aborted) return;
               if (e instanceof SlackError && e.message === "thread_not_found" && root) {
                 s.root = root;
                 s.cursor = "";
@@ -144,6 +149,7 @@ export class WatchRunner {
             });
           }
         }
+        if (signal.aborted) return;
         s.error = null;
         p.error = null;
         p.turn = turn;

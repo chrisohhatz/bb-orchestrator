@@ -1,5 +1,8 @@
 import { z } from "zod";
 import { timestamp, type Identity } from "./config.ts";
+import { DeadlineExceeded, withDeadline } from "./deadline.ts";
+
+const READ_TIMEOUT_MS = 20_000;
 
 const message = z.object({
   ts: timestamp,
@@ -53,29 +56,40 @@ export class SlackClient {
   ): Promise<Record<string, unknown>> {
     const url = new URL(`https://slack.com/api/${method}`);
     for (const [k, v] of Object.entries(params)) if (v) url.searchParams.set(k, v);
-    let res: Response;
     try {
-      res = await this.#fetch(url, {
-        headers: { Authorization: `Bearer ${this.#token}` },
-        signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]),
-        redirect: "error",
+      return await withDeadline(signal, READ_TIMEOUT_MS, async (bounded) => {
+        let res: Response;
+        try {
+          res = await this.#fetch(url, {
+            headers: { Authorization: `Bearer ${this.#token}` },
+            signal: bounded,
+            redirect: "error",
+          });
+        } catch {
+          throw new SlackError("Slack read failed");
+        }
+        bounded.throwIfAborted();
+        if (res.status === 429) {
+          const seconds = Number(res.headers.get("retry-after"));
+          throw new SlackError("ratelimited", Number.isFinite(seconds) && seconds > 0 ? Math.max(1000, seconds * 1000) : 60000);
+        }
+        if (!res.ok) throw new SlackError(`Slack HTTP ${res.status}`);
+        let data: Record<string, unknown>;
+        try {
+          const body = await res.json();
+          bounded.throwIfAborted();
+          data = z.record(z.string(), z.unknown()).parse(body);
+        } catch {
+          throw new SlackError("Invalid Slack response");
+        }
+        if (data.ok !== true) throw new SlackError(codes.has(String(data.error)) ? String(data.error) : "Slack API error");
+        return data;
       });
-    } catch {
-      throw new SlackError(signal.aborted ? "cancelled" : "Slack read failed");
+    } catch (e) {
+      if (signal.aborted) throw new SlackError("cancelled");
+      if (e instanceof DeadlineExceeded) throw new SlackError("Slack read timed out");
+      throw e;
     }
-    if (res.status === 429) {
-      const seconds = Number(res.headers.get("retry-after"));
-      throw new SlackError("ratelimited", Number.isFinite(seconds) && seconds > 0 ? Math.max(1000, seconds * 1000) : 60000);
-    }
-    if (!res.ok) throw new SlackError(`Slack HTTP ${res.status}`);
-    let data: Record<string, unknown>;
-    try {
-      data = z.record(z.string(), z.unknown()).parse(await res.json());
-    } catch {
-      throw new SlackError("Invalid Slack response");
-    }
-    if (data.ok !== true) throw new SlackError(codes.has(String(data.error)) ? String(data.error) : "Slack API error");
-    return data;
   }
   async identity(signal: AbortSignal): Promise<Identity> {
     const r = await this.call("auth.test", {}, signal);

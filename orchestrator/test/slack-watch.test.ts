@@ -71,13 +71,14 @@ import { Engine } from "../core/engine.ts";
 import { registerSlackWatch } from "../slack-watch/server.ts";
 import { Credentials } from "../slack-watch/secrets.ts";
 
-function fixture(recheckMs?: number) {
+function fixture(recheckMs?: number, timings: { stepTimeoutMs?: number; disposeWaitMs?: number; overdueCheckMs?: number } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "slack-watch-test-"));
   const db = new DatabaseSync(":memory:");
   let now = 100000;
   const calls: { method: string; params: URLSearchParams }[] = [],
     beats: string[] = [],
-    audit: string[] = [];
+    audit: string[] = [],
+    alerts: string[] = [];
   // Everything the watcher or the inbox engine logs, to prove no token ever reaches a log line.
   const logs: string[] = [];
   let newIdentity = { team_id: "T1", user_id: "U1", bot_id: "B1" };
@@ -85,12 +86,18 @@ function fixture(recheckMs?: number) {
   let history: any[] = [{ ts: "1.000001", thread_ts: "1.000001", reply_count: 1, text: "old root" }];
   let replies: any[] = [];
   let failure: string | null = null;
+  let historyHold: (() => Promise<Response>) | null = null;
   const fetcher: typeof fetch = async (url, init) => {
     assert.equal(init?.method ?? "GET", "GET");
     authHeaders.push(String((init?.headers as Record<string, string>)?.Authorization));
     const u = new URL(String(url));
     const method = u.pathname.split("/").pop()!;
     calls.push({ method, params: u.searchParams });
+    if (method === "conversations.history" && historyHold) {
+      const hold = historyHold;
+      historyHold = null;
+      return hold();
+    }
     if (failure === "network") throw new Error("xoxb-secret in upstream error");
     if (failure === "rate") return new Response("secret", { status: 429, headers: { "retry-after": "123" } });
     if (failure) return new Response(JSON.stringify({ ok: false, error: failure }));
@@ -142,6 +149,7 @@ function fixture(recheckMs?: number) {
     db,
     dir,
     recheckMs,
+    ...timings,
     now: () => now,
     fetch: fetcher,
     legacyRoutes: () => ({}),
@@ -151,6 +159,7 @@ function fixture(recheckMs?: number) {
       beats.push(source);
     },
     audit: (s: string) => audit.push(s),
+    alertOverdue: (profile: string) => alerts.push(profile),
   };
   const watcher = registerSlackWatch(bb, deps);
   const config = join(dir, "config.json");
@@ -176,6 +185,7 @@ function fixture(recheckMs?: number) {
     calls,
     beats,
     audit,
+    alerts,
     logs,
     authHeaders,
     deps,
@@ -199,7 +209,19 @@ function fixture(recheckMs?: number) {
     failure: (v: string | null) => {
       failure = v;
     },
+    holdNextHistory: () => {
+      let started!: () => void;
+      let release!: (value: Response) => void;
+      const entered = new Promise<void>((resolve) => { started = resolve; });
+      const response = new Promise<Response>((resolve) => { release = resolve; });
+      historyHold = () => {
+        started();
+        return response;
+      };
+      return { entered, release };
+    },
     start: (signal: AbortSignal) => service!.start(signal),
+    dispose: () => dispose!(),
     close: async () => {
       await dispose!();
       db.close();
@@ -662,6 +684,103 @@ const timers = () => process.getActiveResourcesInfo().filter((r) => r === "Timeo
 const settle = async () => {
   for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
 };
+
+async function within<T>(promise: Promise<T>, ms: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([promise, new Promise<null>((resolve) => { timer = setTimeout(resolve, ms, null); })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function startHeldHistory(f: ReturnType<typeof fixture>) {
+  assert.equal((await f.setup()).exitCode, 0);
+  assert.equal((await f.cli(["resume", "alice"])).exitCode, 0);
+  const hold = f.holdNextHistory();
+  const stop = new AbortController();
+  const service = f.start(stop.signal);
+  assert.equal(await within(hold.entered.then(() => true), 1000), true, "the background step reached the held read");
+  const release = () => hold.release(Response.json({ ok: true, messages: [{ ts: "101.000001", user: "U2", text: "late message" }] }));
+  return {
+    release,
+    close: async () => {
+      stop.abort();
+      release();
+      await service;
+      await f.close();
+    },
+  };
+}
+
+test("a never-settling watcher step releases the queue and records its retry", { timeout: 5000 }, async () => {
+  const f = fixture(undefined, { stepTimeoutMs: 40 });
+  const held = await startHeldHistory(f);
+  try {
+    const routes = await within(f.cli(["routes", "alice"]), 700);
+    assert.equal(routes?.exitCode, 0, "the queue must advance while the read remains unresolved");
+    const profile = f.store.get("alice");
+    assert.equal(profile.error, "Watcher step timed out");
+    assert.equal(profile.nextAt, f.deps.now() + 60_000);
+  } finally {
+    await held.close();
+  }
+});
+
+test("dispose returns while a watcher read remains unresolved", { timeout: 5000 }, async () => {
+  const f = fixture(undefined, { disposeWaitMs: 80 });
+  const held = await startHeldHistory(f);
+  const disposing = f.dispose();
+  try {
+    assert.equal(await within(disposing.then(() => true), 700), true, "dispose must return before the held read resolves");
+    const before = f.store.get("alice");
+    held.release();
+    await settle();
+    assert.deepEqual(f.store.get("alice"), before);
+    assert.equal(f.store.backlog("alice"), 0);
+    assert.equal(f.beats.length, 0);
+    assert.equal(f.engine.items().length, 0);
+  } finally {
+    await held.close();
+    await disposing;
+  }
+});
+
+test("a timed-out watcher discards a late page without a write, import or heartbeat", { timeout: 5000 }, async () => {
+  const f = fixture(undefined, { stepTimeoutMs: 40 });
+  const held = await startHeldHistory(f);
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 130));
+    const changes = () => f.db.prepare("SELECT total_changes() AS n").get()?.n;
+    const before = changes();
+    held.release();
+    assert.equal((await within(f.cli(["routes", "alice"]), 700))?.exitCode, 0);
+    assert.equal(changes(), before, "the late result must not write anything");
+    assert.equal(f.store.backlog("alice"), 0);
+    assert.equal(f.engine.items().length, 0);
+    assert.equal(f.beats.length, 0);
+  } finally {
+    await held.close();
+  }
+});
+
+test("an overdue watcher logs and reports its status while the step is held", { timeout: 5000 }, async () => {
+  const f = fixture(undefined, { overdueCheckMs: 25 });
+  const held = await startHeldHistory(f);
+  try {
+    f.advance(6 * 60_000);
+    for (let i = 0; i < 20 && !f.logs.some((line) => line.includes("Slack watcher alice is overdue")); i++)
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(f.logs.filter((line) => line.includes("Slack watcher alice is overdue")).length, 1);
+    assert.deepEqual(f.alerts, ["alice"]);
+    const status = await within(f.cli(["status", "alice"]), 700);
+    assert.equal(status?.exitCode, 0);
+    assert.equal(JSON.parse(status!.stdout!)[0].overdueSince, f.deps.now() - 6 * 60_000);
+    assert.equal(f.beats.length, 0);
+  } finally {
+    await held.close();
+  }
+});
 
 test("a fresh install with no watcher profile arms no timer and reads neither SQLite nor Slack", { timeout: 10000 }, async () => {
   const f = fixture();

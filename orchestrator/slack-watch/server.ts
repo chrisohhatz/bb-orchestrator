@@ -6,7 +6,8 @@ import { channelSchema, configSchema, profileName, stamp, type Route, type Ident
 import { Credentials } from "./secrets.ts";
 import { SlackClient, SlackError } from "./slack.ts";
 import { WatchRunner, type WatchDeps } from "./runner.ts";
-import { newScan, WatchStore, UnknownProfile } from "./store.ts";
+import { newScan, WatchStore, UnknownProfile, type Profile } from "./store.ts";
+import { DeadlineExceeded, withDeadline } from "./deadline.ts";
 import type { Db } from "../core/db.ts";
 
 export interface ServerDeps extends Omit<WatchDeps, "client"> {
@@ -15,8 +16,26 @@ export interface ServerDeps extends Omit<WatchDeps, "client"> {
   legacyRoutes: () => Record<string, string[]>;
   fetch?: typeof fetch;
   audit: (action: string) => void;
+  alertOverdue?: (profile: string) => void;
   recheckMs?: number;
+  stepTimeoutMs?: number;
+  disposeWaitMs?: number;
+  overdueCheckMs?: number;
 }
+const STEP_TIMEOUT_MS = 60_000;
+const STEP_RETRY_MS = 60_000;
+const DISPOSE_WAIT_MS = 4_000;
+const OVERDUE_MS = 5 * 60_000;
+const OVERDUE_CHECK_MS = 60_000;
+
+function overdueSince(p: Profile, at: number): number | null {
+  if (p.config.paused || !p.config.channels.length) return null;
+  const next = Math.min(...Object.values(p.scans).map((s) =>
+    Math.max(s.nextAt, s.lastRead ?? 0, s.heartbeat ?? 0, Number(s.baseline) * 1000)));
+  const dueAt = Math.max(p.nextAt, next);
+  return at - dueAt > OVERDUE_MS ? dueAt : null;
+}
+
 const sameIdentity = (a: Identity, b: Identity) => a.team === b.team && a.user === b.user && a.bot === b.bot;
 class OperatorError extends Error {}
 function readConfig(path: string) {
@@ -98,6 +117,27 @@ export function registerSlackWatch(bb: BbPluginApi, deps: ServerDeps) {
     });
   const client = (name: string) => new SlackClient(credentials.read(name), deps.fetch);
   const runner = new WatchRunner(store, { ...deps, client });
+  const overdueProfiles = new Set<string>();
+  let overdueTimer: ReturnType<typeof setInterval> | null = null;
+  const checkOverdue = () => {
+    try {
+      const overdue = new Set(store.all().filter((p) => overdueSince(p, now()) !== null).map((p) => p.config.profile));
+      for (const name of overdueProfiles) if (!overdue.has(name)) overdueProfiles.delete(name);
+      for (const name of overdue) {
+        if (overdueProfiles.has(name)) continue;
+        overdueProfiles.add(name);
+        bb.log.warn(`Slack watcher ${name} is overdue`);
+        deps.alertOverdue?.(name);
+      }
+    } catch {
+      bb.log.warn("Slack watcher overdue check failed");
+    }
+  };
+  const stopOverdueCheck = () => {
+    if (overdueTimer) clearInterval(overdueTimer);
+    overdueTimer = null;
+    overdueProfiles.clear();
+  };
   const available = (r: Route) => {
     if (!deps.recipient(r.to)) throw new OperatorError("Recipient role does not exist or is stopped; fix it before enabling this route");
     if (Object.hasOwn(deps.legacyRoutes(), r.source) || Object.hasOwn(store.routes(), r.source))
@@ -117,23 +157,25 @@ export function registerSlackWatch(bb: BbPluginApi, deps: ServerDeps) {
     }
     return { identity, checks };
   }
-  const guard = (f: (signal: AbortSignal) => Promise<unknown>, ctx: { threadId?: string; signal?: AbortSignal }, action?: string) => {
+  const guard = (f: (signal: AbortSignal) => Promise<unknown>, ctx: { threadId?: string; signal?: AbortSignal }, action?: string, readDuringStep = false) => {
     if (ctx.threadId) throw new OperatorError("slack-watch is operator-only; run it from your terminal");
-    return exclusive(async () => {
+    const execute = async () => {
       const signal = AbortSignal.any([lifetime.signal, ctx.signal ?? new AbortController().signal, AbortSignal.timeout(120000)]);
       signal.throwIfAborted();
       let result: unknown;
       try {
         result = await f(signal);
       } finally {
-        if (action) {
+        if (action && !lifetime.signal.aborted) {
           syncEnabled(); // every command that can change a profile keeps the marker true to SQLite
           kick(); // and an idle service rechecks it at once
         }
       }
+      signal.throwIfAborted();
       if (action) deps.audit(action); // fixed action only, never argv or imported content
       return output(result);
-    });
+    };
+    return readDuringStep && active ? execute() : exclusive(execute);
   };
   const declared = defineCli({
     name: "orchestrator",
@@ -226,7 +268,7 @@ export function registerSlackWatch(bb: BbPluginApi, deps: ServerDeps) {
             async () => {
               // A marker lost while bb ran (deleted, or a restored database) would leave an enabled profile unpolled
               // with nothing saying so: status already reads SQLite, so it puts the marker back and wakes the service.
-              if (store.all().some((s) => !s.config.paused) !== existsSync(marker)) {
+              if (!active && store.all().some((s) => !s.config.paused) !== existsSync(marker)) {
                 syncEnabled();
                 kick();
               }
@@ -236,11 +278,14 @@ export function registerSlackWatch(bb: BbPluginApi, deps: ServerDeps) {
                 identity: s.identity,
                 nextAt: s.nextAt,
                 error: s.error,
+                overdueSince: overdueSince(s, now()),
                 pendingImports: store.backlog(s.config.profile),
                 channels: s.config.channels.map((c) => ({ ...c, ...s.scans[c.id], roots: store.roots(s.config.profile, c.id) })),
               }));
             },
             ctx,
+            undefined,
+            true,
           ),
       }),
       "slack-watch test": cliCommand({
@@ -341,39 +386,65 @@ export function registerSlackWatch(bb: BbPluginApi, deps: ServerDeps) {
       // start: a crash between a save and the marker write, a restored database or a deleted marker must not leave an
       // enabled profile silently unpolled. A fresh install has no such folder, so it still reads nothing.
       if (existsSync(credentials.dir)) await reconcileMarker(stopping);
-      while (!stopping.aborted) {
-        kicked = false;
-        const names = await exclusive(async () => (stopping.aborted ? [] : enabled()));
-        if (!names.length) {
-          const recheckMs = existsSync(credentials.dir) ? deps.recheckMs ?? 60_000 : undefined;
-          if (await idle(stopping, recheckMs)) await reconcileMarker(stopping);
-          continue;
+      try {
+        while (!stopping.aborted) {
+          kicked = false;
+          const names = await exclusive(async () => (stopping.aborted ? [] : enabled()));
+          if (!names.length) {
+            stopOverdueCheck();
+            const recheckMs = existsSync(credentials.dir) ? deps.recheckMs ?? 60_000 : undefined;
+            if (await idle(stopping, recheckMs)) await reconcileMarker(stopping);
+            continue;
+          }
+          if (overdueTimer === null) {
+            checkOverdue();
+            overdueTimer = setInterval(checkOverdue, deps.overdueCheckMs ?? OVERDUE_CHECK_MS);
+          }
+          for (const name of names) {
+            if (stopping.aborted) break;
+            await exclusive(async () => {
+              if (stopping.aborted || pausing.has(name)) return;
+              const controller = new AbortController();
+              active = { name, controller };
+              try {
+                await withDeadline(stopping, deps.stepTimeoutMs ?? STEP_TIMEOUT_MS, (bounded) => runner.step(name, bounded, 2), controller);
+              } catch (error) {
+                if (stopping.aborted || pausing.has(name)) return;
+                if (!(error instanceof DeadlineExceeded)) throw error;
+                try {
+                  const p = store.get(name);
+                  p.error = "Watcher step timed out";
+                  p.nextAt = now() + STEP_RETRY_MS;
+                  store.save(p);
+                } catch {
+                  bb.log.warn("Slack watcher could not record its step timeout");
+                }
+              } finally {
+                active = null;
+              }
+            });
+          }
+          try {
+            await sleep(1000, undefined, { signal: stopping });
+          } catch {
+            break;
+          }
         }
-        for (const name of names) {
-          if (stopping.aborted) break;
-          await exclusive(async () => {
-            if (stopping.aborted || pausing.has(name)) return;
-            const controller = new AbortController();
-            active = { name, controller };
-            try {
-              await runner.step(name, AbortSignal.any([stopping, controller.signal]), 2);
-            } finally {
-              active = null;
-            }
-          });
-        }
-        try {
-          await sleep(1000, undefined, { signal: stopping });
-        } catch {
-          break;
-        }
+      } finally {
+        stopOverdueCheck();
       }
     },
   });
   bb.onDispose(async () => {
     lifetime.abort();
     active?.controller.abort();
-    await queue;
+    stopOverdueCheck();
+    try {
+      await withDeadline(new AbortController().signal, deps.disposeWaitMs ?? DISPOSE_WAIT_MS, () => queue);
+    } catch (error) {
+      if (!(error instanceof DeadlineExceeded)) throw error;
+      bb.log.warn("Slack watcher dispose reached its wait limit");
+    }
   });
   return { cli, routes: () => store.routes() };
 }
