@@ -64,7 +64,7 @@ test("a queued wake removed before it went is told to the CoS", async () => {
   assert.match(s.toCos()[0]!.body, /queued wake cancelled/);
 });
 
-test("only a successfully delivered inline digest whose turn ended idle escapes dead-wake notices", async () => {
+test("an idle inline digest resurfaces urgent mail once and escapes dead-wake notices", async () => {
   for (const end of ["idle", "error"] as const) {
     const s = setup();
     const worker = s.e.register("T-w", "thread", "demo", s.lead.threadId);
@@ -75,9 +75,84 @@ test("only a successfully delivered inline digest whose turn ended idle escapes 
     s.e.setStatus(worker.threadId, "active");
     s.e.setStatus(worker.threadId, end);
     await s.run(5);
+    assert.equal(s.sent.filter((x) => x.threadId === worker.threadId && x.text.includes(mail.id)).length, 2,
+      `urgent mail comes back once when the inline turn ends ${end}`);
     assert.equal(s.toCos().length, end === "idle" ? 0 : 1, `turn ended ${end}`);
     assert.equal(s.e.batch.readAt(mail.id), null, "no cursor ack");
+    if (end === "idle") {
+      s.e.setStatus(worker.threadId, "active");
+      assert.match(s.e.batch.read(worker).text, new RegExp(mail.id));
+      s.e.setStatus(worker.threadId, "idle");
+      await s.run(5);
+      assert.equal(s.sent.filter((x) => x.threadId === worker.threadId && x.text.includes(mail.id)).length, 2);
+      assert.equal(s.toCos().length, 0);
+    }
   }
+});
+
+for (const end of ["idle", "error", "restart", "acknowledged", "queued"] as const) {
+  test(`an explicit urgent read followed by ${end} resurfaces only when unacked`, async () => {
+    const s = setup();
+    const mail = s.e.send(s.cos, s.lead.address, "urgent review", null, null, { severity: "ACTION" });
+    const wakes = () => s.sent.filter((x) => x.threadId === s.lead.threadId && x.text.includes(mail.id));
+    await s.run(2);
+    assert.equal(wakes().length, 1);
+    s.e.setStatus(s.lead.threadId, "active");
+    assert.match(s.e.batch.read(s.lead).text, new RegExp(mail.id));
+    if (end === "acknowledged") s.e.ack(s.lead, mail.id, "done", "reviewed");
+    if (end === "queued") s.queued();
+    if (end === "restart") {
+      s.e.setStatus(s.lead.threadId, "stopped");
+      await s.run(4);
+      assert.equal(wakes().length, 1, "the wake waits for Start");
+      s.e.setStatus(s.lead.threadId, "active");
+    }
+    s.e.setStatus(s.lead.threadId, end === "error" ? "error" : "idle");
+    await s.run(5);
+    const expected = end === "acknowledged" ? 1 : 2;
+    assert.equal(wakes().length, expected, `urgent wake count after ${end}`);
+    if (end === "queued") {
+      const wake = s.e.batch.wakes().find((w) => w.recipient === s.lead.address)!;
+      assert.equal(wake.state, "queued");
+      s.e.dispatched(wake.queued_id!);
+    }
+    if (end !== "acknowledged") {
+      s.e.setStatus(s.lead.threadId, "active");
+      assert.match(s.e.batch.read(s.lead).text, new RegExp(mail.id));
+      s.e.setStatus(s.lead.threadId, "idle");
+    }
+    await s.run(5);
+    assert.equal(wakes().length, expected, "no repeated resurfacing after the second turn");
+    assert.equal(s.toCos().length, 0);
+    if (end === "idle" || end === "acknowledged") {
+      const fresh = s.e.send(s.cos, s.lead.address, "new urgent review", null, null, { severity: "ACTION" });
+      const freshWakes = () => s.sent.filter((x) => x.threadId === s.lead.threadId && x.text.includes(fresh.id));
+      for (let i = 0; i < 14 && freshWakes().length === 0; i++) await s.run(1);
+      assert.equal(freshWakes().length, 1, "new urgent mail wakes independently");
+      if (end === "acknowledged") assert.equal(wakes().length, 1, "acknowledged mail stays out of the new digest");
+      s.e.setStatus(s.lead.threadId, "active");
+      assert.match(s.e.batch.read(s.lead).text, new RegExp(fresh.id));
+      s.e.setStatus(s.lead.threadId, "idle");
+      await s.run(5);
+      assert.equal(freshWakes().length, 2, "the previously unseen item gets its own read-based resurfacing");
+      await s.run(5);
+      assert.equal(freshWakes().length, 2);
+    }
+  });
+}
+
+test("a read low-urgency item stays silent when its turn ends", async () => {
+  const s = setup();
+  const mail = s.e.send(s.cos, s.lead.address, "low urgency", null, null, { severity: "INFO" });
+  const wakes = () => s.sent.filter((x) => x.threadId === s.lead.threadId && x.text.includes(mail.id));
+  s.clock.t += 60 * 60_000;
+  await s.run(1);
+  assert.equal(wakes().length, 1);
+  s.e.setStatus(s.lead.threadId, "active");
+  assert.match(s.e.batch.read(s.lead).text, new RegExp(mail.id));
+  s.e.setStatus(s.lead.threadId, "idle");
+  await s.run(5);
+  assert.equal(wakes().length, 1);
 });
 
 test("a replacement holder never inherits the old holder's dead wake: its own mail wakes it", async () => {

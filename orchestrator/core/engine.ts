@@ -1780,6 +1780,7 @@ export class Engine {
         owner: this.owner.name,
         agent: (address) => this.agentByAddress(address),
         held: (a) => this.fenced.has(a.threadId) || !!this.ports.compactBusy?.(a.threadId) || !!(a.project && this.project(a.project)?.heldAt),
+        canRemind: (a) => this.finishedInbox(a) === null,
         deliver: (a, text, token, bare, meta) => this.ports.deliver(a.threadId, text, { id: `wake:${token}`, sender: "orchestrator", recipient: a.address, kind: "notice", body: bare, ...(meta ? { wake: meta } : {}) } as Item & { wake?: WakeMeta }),
         nudge: (a, text, token) => this.ports.deliver(a.threadId, text, { id: `nudge:${token}`, sender: "orchestrator", recipient: a.address, kind: "notice" } as Item),
         log: (text) => this.ports.log(text),
@@ -2562,6 +2563,7 @@ export class Engine {
     }
     tx(this.db, () => {
       this.closeItems(`id = ?`, [id], outcome, note);
+      if (this.settings.batchInbox) this.batch.ackSeenItem(by, id);
       answerOwnerRecheck(this.db, id, by.address, outcome, note, this.now());
       this.ackNote(by, it, outcome, note);
     });

@@ -61,6 +61,7 @@ interface Wake {
   host_offline_attempts: number;
   digest_seq: number | null;
   digest_turn: "active" | "idle" | null;
+  reminder_seqs: string | null;
 }
 interface InboxPage {
   text: string;
@@ -185,10 +186,12 @@ export class BatchInbox {
       addColumn(db, "inbox_entries", "woken_at", "INTEGER");
       addColumn(db, "inbox_entries", "nudged_at", "INTEGER");
       addColumn(db, "inbox_entries", "owner_shown_at", "INTEGER");
+      addColumn(db, "inbox_entries", "reminded_seq", "INTEGER");
       addColumn(db, "inbox_wakes", "recover_on_idle", "INTEGER NOT NULL DEFAULT 0");
       addColumn(db, "inbox_wakes", "nudged_at", "INTEGER");
       addColumn(db, "inbox_wakes", "digest_seq", "INTEGER");
       addColumn(db, "inbox_wakes", "digest_turn", "TEXT");
+      addColumn(db, "inbox_wakes", "reminder_seqs", "TEXT");
       addColumn(db, "inbox_wakes", "urgency", "TEXT NOT NULL DEFAULT 'high'");
       addColumn(db, "inbox_wakes", "host_offline_poked_id", "TEXT");
       addColumn(db, "inbox_wakes", "host_offline_attempts", "INTEGER NOT NULL DEFAULT 0");
@@ -821,6 +824,13 @@ export class BatchInbox {
   readOne(id: string): void {
     this.db.prepare(`UPDATE inbox_entries SET acked_at=? WHERE item_id=? AND acked_at IS NULL`).run(this.now(), id);
   }
+
+  ackSeenItem(a: Agent, id: string): void {
+    this.db.prepare(`UPDATE inbox_entries AS e SET acked_at=? WHERE item_id=? AND recipient=? AND acked_at IS NULL AND (
+      EXISTS (SELECT 1 FROM inbox_seen s WHERE s.recipient=e.recipient AND s.thread_id=? AND s.through_seq>=e.seq)
+      OR EXISTS (SELECT 1 FROM inbox_wakes w WHERE w.recipient=e.recipient AND w.state IN ('sent','sending')
+        AND w.digest_turn='active' AND w.digest_seq>=e.seq))`).run(this.now(), id, a.address, a.threadId);
+  }
   /** The owner's Resend: a wake that went out, is unsure or died starts again now, so the recipient is woken for its unread. */
   rewake(address: string): boolean {
     const updated = this.db
@@ -928,12 +938,21 @@ export class BatchInbox {
   wakeState(address: string): string | null {
     return (this.db.prepare(`SELECT state FROM inbox_wakes WHERE recipient=?`).get(address) as { state: string } | undefined)?.state ?? null;
   }
+  private markReminded(recipient: string, sequences: string | null): void {
+    if (sequences === null) return;
+    this.db.prepare(`UPDATE inbox_entries SET reminded_seq=seq
+      WHERE recipient=? AND acked_at IS NULL AND seq IN (SELECT value FROM json_each(?))`).run(recipient, sequences);
+  }
+
   dispatched(id: string): void {
     const at = this.now();
-    const w = this.db.prepare(`SELECT recipient, through_seq FROM inbox_wakes WHERE queued_id=? AND state='queued'`).get(id) as
-      | { recipient: string; through_seq: number }
-      | undefined;
-    this.db.prepare(`UPDATE inbox_wakes SET state='sent',last_at=?,queued_id=NULL,host_offline_poked_id=NULL,host_offline_attempts=0 WHERE queued_id=? AND state='queued'`).run(at, id);
+    const w = tx(this.db, () => {
+      const dispatched = this.db.prepare(`UPDATE inbox_wakes SET state='sent',last_at=?,queued_id=NULL,host_offline_poked_id=NULL,host_offline_attempts=0
+        WHERE queued_id=? AND state='queued' RETURNING recipient,through_seq,reminder_seqs`)
+        .get(at, id) as Pick<Wake, "recipient" | "through_seq" | "reminder_seqs"> | undefined;
+      if (dispatched) this.markReminded(dispatched.recipient, dispatched.reminder_seqs);
+      return dispatched;
+    });
     this.hostOfflineNextCheck.delete(id);
     this.hostOfflineConnectedSince.delete(id);
     // a queued wake starts its turn when bb dispatches it: that is the wake's time for the gap and the counts
@@ -1314,6 +1333,7 @@ export class BatchInbox {
     owner?: string;
     agent(address: string): Agent | null;
     held(a: Agent): boolean;
+    canRemind?(a: Agent): boolean;
     /** bare: the wake without its digest, for a recipient bb will queue it behind (a turn under way) */
     deliver(a: Agent, text: string, token: string, bare: string, meta?: WakeMeta): Promise<DeliverResult>;
     /** One line into a running turn (steer-if-active). */
@@ -1345,8 +1365,11 @@ export class BatchInbox {
     // only imported mail can be paused
     const rows = this.db
       .prepare(
-        `SELECT e.recipient, e.item_id, e.seq, e.severity, e.needs_reply, e.wake_kind, e.due_at, COALESCE(e.arrived_at, 0) AS arrived_at, e.cos_lead_copy, i.kind, i.state AS item_state, x.item_id IS NOT NULL AS ext
+        `SELECT e.recipient, e.item_id, e.seq, e.severity, e.needs_reply, e.wake_kind, e.due_at, COALESCE(e.arrived_at, 0) AS arrived_at, e.cos_lead_copy, i.kind, i.state AS item_state, x.item_id IS NOT NULL AS ext,
+           i.needs_ack, e.reminded_seq, s.through_seq AS seen_through
          FROM inbox_entries e LEFT JOIN external_mail x ON x.item_id=e.item_id LEFT JOIN items i ON i.id=e.item_id
+         LEFT JOIN agents a ON a.address=e.recipient AND a.retired_at IS NULL
+         LEFT JOIN inbox_seen s ON s.recipient=e.recipient AND s.thread_id=a.thread_id
          WHERE e.acked_at IS NULL ORDER BY e.seq`,
       )
       .all() as {
@@ -1362,21 +1385,27 @@ export class BatchInbox {
       kind: string;
       item_state: string;
       ext: number;
+      needs_ack: number | null;
+      reminded_seq: number | null;
+      seen_through: number | null;
     }[];
-    const perRecipient = new Map<string, { maxHighSeq: number; oldestLowDue: number | null; maxSeq: number; maxCosDecisionSeq: number | null }>();
+    const perRecipient = new Map<string, { maxHighSeq: number; oldestLowDue: number | null; maxSeq: number; maxCosDecisionSeq: number | null; reminders: number[] }>();
     for (const r of rows) {
       if (r.ext && o.paused?.(r.item_id)) continue;
       const tier = this.tierOf(r.wake_kind, rules);
       const highDue = r.needs_reply === 1 || (r.due_at !== null && r.due_at <= now) || (tier === "high" && (r.due_at === null || r.severity !== "INFO"));
       const lowDue = tier === "low" && r.cos_lead_copy === 0 && r.due_at === null && windowMs > 0 && r.arrived_at + windowMs <= now;
-      if (!highDue && !lowDue) continue;
+      const needsReminder = r.item_state !== "closed" && (highDue || r.needs_ack === 1)
+        && r.seq <= (r.seen_through ?? 0) && r.reminded_seq !== r.seq;
+      if (!highDue && !lowDue && !needsReminder) continue;
       let rec = perRecipient.get(r.recipient);
       if (!rec) {
-        rec = { maxHighSeq: 0, oldestLowDue: null, maxSeq: r.seq, maxCosDecisionSeq: null };
+        rec = { maxHighSeq: 0, oldestLowDue: null, maxSeq: r.seq, maxCosDecisionSeq: null, reminders: [] };
         perRecipient.set(r.recipient, rec);
       }
       if (r.seq > rec.maxSeq) rec.maxSeq = r.seq;
       if (highDue) rec.maxHighSeq = r.seq;
+      if (needsReminder) rec.reminders.push(r.seq);
       if (r.recipient === "cos" && r.kind === "decision.new" && r.item_state !== "closed") {
         if (rec.maxCosDecisionSeq === null || r.seq > rec.maxCosDecisionSeq) rec.maxCosDecisionSeq = r.seq;
       }
@@ -1392,7 +1421,7 @@ export class BatchInbox {
     for (const [recipient, rec] of perRecipient) {
       if (this.closed) return;
       if (this.inflight.has(recipient)) continue;
-      const targetUrgency: UrgencyTier = rec.maxHighSeq > 0 ? "high" : "low";
+      const targetUrgency: UrgencyTier = rec.maxHighSeq > 0 || rec.reminders.length ? "high" : "low";
       const initialDue = rec.maxCosDecisionSeq !== null ? now : targetUrgency === "high" ? now + o.debounceMs : now;
       this.db
         .prepare(
@@ -1410,10 +1439,16 @@ export class BatchInbox {
         continue;
       }
       if (!["idle", "unknown", "error"].includes(a.status)) continue;
-      const seen = this.db.prepare(`SELECT through_seq FROM inbox_seen WHERE recipient=? AND thread_id=?`)
-        .get(recipient, a.threadId) as { through_seq: number } | undefined;
+      const remindersAllowed = rec.reminders.length > 0 && (o.canRemind?.(a) ?? true);
+      if (!remindersAllowed && rec.maxHighSeq === 0 && rec.oldestLowDue === null) continue;
+      const seen = this.db.prepare(`SELECT through_seq,seen_at FROM inbox_seen WHERE recipient=? AND thread_id=?`)
+        .get(recipient, a.threadId) as { through_seq: number; seen_at: number } | undefined;
       const unseen = rec.maxSeq > (seen?.through_seq ?? 0);
       const answeredWake = unseen && w.through_seq <= (seen?.through_seq ?? 0) && ["sent", "uncertain", "dead"].includes(w.state);
+      const retryingReminder = w.reminder_seqs !== null && w.state !== "sent";
+      const reminderDue = seen && remindersAllowed && ["sent", "uncertain", "dead"].includes(w.state)
+        && (!retryingReminder || w.attempts < 2)
+        && now - Math.max(w.last_at ?? 0, a.idleAt ?? 0, seen.seen_at) >= o.retryMs;
       // A new CoS decision.new cannot wait for retryMs behind an earlier unacked, failed or dead wake.
       if (rec.maxCosDecisionSeq !== null && rec.maxCosDecisionSeq > w.through_seq) {
         if (w.state === "dead") {
@@ -1433,13 +1468,13 @@ export class BatchInbox {
             .run(nextToken, now, nextSeq, recipient, w.token);
           w = this.db.prepare(`SELECT * FROM inbox_wakes WHERE recipient=?`).get(recipient) as Wake;
         }
-      } else if (answeredWake || (rec.maxHighSeq > w.through_seq && this.canReplaceWake(w, a.threadId))) {
+      } else if (answeredWake || reminderDue || (rec.maxHighSeq > w.through_seq && this.canReplaceWake(w, a.threadId))) {
         const due = w.last_at === null ? now : Math.max(now, w.last_at + o.debounceMs);
         this.db
-          .prepare(`UPDATE inbox_wakes SET state='pending',token=?,attempts=0,due_at=?,queued_id=NULL,through_seq=?,
+          .prepare(`UPDATE inbox_wakes SET state='pending',token=?,attempts=?,due_at=?,queued_id=NULL,through_seq=?,
             host_offline_poked_id=NULL,host_offline_attempts=0,note=NULL,recover_on_idle=0,nudged_at=NULL,urgency=?
             WHERE recipient=? AND token=?`)
-          .run(token(), due, rec.maxSeq, targetUrgency, recipient, w.token);
+          .run(token(), reminderDue && retryingReminder ? w.attempts : 0, due, rec.maxSeq, targetUrgency, recipient, w.token);
         w = this.db.prepare(`SELECT * FROM inbox_wakes WHERE recipient=?`).get(recipient) as Wake;
       }
       if (w.state === "queued" && w.queued_id && w.host_offline_poked_id !== w.queued_id && o.releaseHostOfflineWake) {
@@ -1566,7 +1601,7 @@ export class BatchInbox {
           nextUrgency = "high";
           nextSeq = Math.max(w.through_seq, rec.maxSeq);
           const base = Math.max(Math.min(w.due_at, rec.maxCosDecisionSeq !== null ? now : now + o.debounceMs), debounceUntil);
-          if (gapped(recipient)) {
+          if (gapped(recipient) && !reminderDue) {
             const last = gap > 0 ? this.lastWake(recipient, a.threadId) : null;
             nextDue = this.urgent(recipient, now, o.paused) || last === null ? base : Math.max(base, last + gap);
           } else {
@@ -1586,10 +1621,13 @@ export class BatchInbox {
       }
       if (w.state !== "pending" || (!rearmed && w.due_at > now)) continue;
       this.inflight.add(recipient);
+      const reminderSeqs = remindersAllowed ? rec.reminders.filter((seq) => seq <= w.through_seq && seq <= (seen?.through_seq ?? 0)) : [];
+      const reminders = reminderSeqs.length ? JSON.stringify(reminderSeqs) : null;
       // Persist before the async SDK boundary: crash recovery retries only this wake, never the messages.
       const claim = this.db
-        .prepare(`UPDATE inbox_wakes SET state='sending',attempts=attempts+1,last_at=?,digest_seq=NULL,digest_turn=NULL WHERE recipient=? AND token=? AND state='pending'`)
-        .run(rearmed ? w.due_at : now, recipient, w.token) as { changes: number | bigint };
+        .prepare(`UPDATE inbox_wakes SET state='sending',attempts=attempts+1,last_at=?,digest_seq=NULL,digest_turn=NULL,reminder_seqs=?
+          WHERE recipient=? AND token=? AND state='pending'`)
+        .run(rearmed ? w.due_at : now, reminders, recipient, w.token) as { changes: number | bigint };
       if (!Number(claim.changes)) {
         this.inflight.delete(recipient);
         continue;
@@ -1619,11 +1657,15 @@ export class BatchInbox {
             this.ack(a, d.cursor);
             continue;
           }
-          const sent = this.db.prepare(`UPDATE inbox_wakes SET state=?,queued_id=?,last_at=?,host_offline_poked_id=NULL,host_offline_attempts=0,
-            digest_seq=CASE WHEN ? IS NULL THEN digest_seq END,digest_turn=CASE WHEN ? IS NULL THEN digest_turn END,
-            note=CASE WHEN note=? THEN NULL ELSE note END WHERE recipient=? AND token=? RETURNING digest_seq,digest_turn`)
-            .get(queuedId ? "queued" : "sent", queuedId, sentAt, queuedId, queuedId, WORKTREE_REMOVED, recipient, w.token) as
-              Pick<Wake, "digest_seq" | "digest_turn"> | undefined;
+          const sent = tx(this.db, () => {
+            const recorded = this.db.prepare(`UPDATE inbox_wakes SET state=?,queued_id=?,last_at=?,host_offline_poked_id=NULL,host_offline_attempts=0,
+              digest_seq=CASE WHEN ? IS NULL THEN digest_seq END,digest_turn=CASE WHEN ? IS NULL THEN digest_turn END,
+              note=CASE WHEN note=? THEN NULL ELSE note END WHERE recipient=? AND token=? RETURNING digest_seq,digest_turn`)
+              .get(queuedId ? "queued" : "sent", queuedId, sentAt, queuedId, queuedId, WORKTREE_REMOVED, recipient, w.token) as
+                Pick<Wake, "digest_seq" | "digest_turn"> | undefined;
+            if (recorded && !queuedId) this.markReminded(recipient, reminders);
+            return recorded;
+          });
           if (sent?.digest_seq != null && sent.digest_turn === "idle") this.rememberSeen(a, sent.digest_seq);
           if (meta.ownerItemIds.length) {
             const markShown = this.db.prepare(`UPDATE inbox_entries SET owner_shown_at=? WHERE item_id=? AND owner_shown_at IS NULL`);
