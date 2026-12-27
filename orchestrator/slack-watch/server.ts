@@ -15,6 +15,7 @@ export interface ServerDeps extends Omit<WatchDeps, "client"> {
   legacyRoutes: () => Record<string, string[]>;
   fetch?: typeof fetch;
   audit: (action: string) => void;
+  recheckMs?: number;
 }
 const sameIdentity = (a: Identity, b: Identity) => a.team === b.team && a.user === b.user && a.bot === b.bot;
 class OperatorError extends Error {}
@@ -49,26 +50,26 @@ const output = (data: unknown) => ({ exitCode: 0, stdout: `${JSON.stringify(data
 export function registerSlackWatch(bb: BbPluginApi, deps: ServerDeps) {
   const store = new WatchStore(deps.db),
     credentials = new Credentials(join(deps.dir, "credentials"));
-  // The service sleeps on this instead of a timer while no profile is enabled: resume wakes it, unload settles it.
   let kicked = false,
     wake: (() => void) | null = null;
   const kick = () => {
     kicked = true;
     wake?.();
   };
-  const idle = (signal: AbortSignal) =>
-    new Promise<void>((resolve) => {
-      if (kicked || signal.aborted) return resolve();
-      const done = () => {
-        signal.removeEventListener("abort", done);
+  const idle = (signal: AbortSignal, recheckMs?: number) =>
+    new Promise<boolean>((resolve) => {
+      if (kicked || signal.aborted) return resolve(false);
+      const done = (recheck: boolean) => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", interrupt);
         wake = null;
-        resolve();
+        resolve(recheck);
       };
-      wake = done;
-      signal.addEventListener("abort", done, { once: true });
+      const interrupt = () => done(false);
+      const timer = recheckMs === undefined ? undefined : setTimeout(() => done(true), recheckMs);
+      wake = interrupt;
+      signal.addEventListener("abort", interrupt, { once: true });
     });
-  // A file that exists exactly while some profile is enabled (not paused). The service checks it before touching
-  // SQLite, so an install with no watcher, or only paused ones, reads nothing at startup or ever after.
   const marker = join(deps.dir, "enabled");
   const syncEnabled = () => {
     if (store.all().some((p) => !p.config.paused)) {
@@ -88,6 +89,13 @@ export function registerSlackWatch(bb: BbPluginApi, deps: ServerDeps) {
     queue = job.catch(() => {});
     return job;
   };
+  const reconcileMarker = (signal: AbortSignal) =>
+    exclusive(async () => {
+      if (signal.aborted || !existsSync(credentials.dir)) return;
+      try {
+        syncEnabled();
+      } catch {}
+    });
   const client = (name: string) => new SlackClient(credentials.read(name), deps.fetch);
   const runner = new WatchRunner(store, { ...deps, client });
   const available = (r: Route) => {
@@ -332,20 +340,13 @@ export function registerSlackWatch(bb: BbPluginApi, deps: ServerDeps) {
       // Once a watcher has been set up (its credentials folder exists), check the marker against SQLite once per
       // start: a crash between a save and the marker write, a restored database or a deleted marker must not leave an
       // enabled profile silently unpolled. A fresh install has no such folder, so it still reads nothing.
-      if (existsSync(credentials.dir))
-        await exclusive(async () => {
-          try {
-            syncEnabled();
-          } catch {
-            // the marker stays as it was; status repairs it
-          }
-        });
+      if (existsSync(credentials.dir)) await reconcileMarker(stopping);
       while (!stopping.aborted) {
         kicked = false;
         const names = await exclusive(async () => (stopping.aborted ? [] : enabled()));
-        // Nothing enabled (a fresh install, or every profile paused): no timer and no reads until a resume.
         if (!names.length) {
-          await idle(stopping);
+          const recheckMs = existsSync(credentials.dir) ? deps.recheckMs ?? 60_000 : undefined;
+          if (await idle(stopping, recheckMs)) await reconcileMarker(stopping);
           continue;
         }
         for (const name of names) {

@@ -71,7 +71,7 @@ import { Engine } from "../core/engine.ts";
 import { registerSlackWatch } from "../slack-watch/server.ts";
 import { Credentials } from "../slack-watch/secrets.ts";
 
-function fixture() {
+function fixture(recheckMs?: number) {
   const dir = mkdtempSync(join(tmpdir(), "slack-watch-test-"));
   const db = new DatabaseSync(":memory:");
   let now = 100000;
@@ -141,6 +141,7 @@ function fixture() {
   const deps = {
     db,
     dir,
+    recheckMs,
     now: () => now,
     fetch: fetcher,
     legacyRoutes: () => ({}),
@@ -766,25 +767,22 @@ test("an enabled profile whose marker is lost (crash, restored database) polls a
   }
 });
 
-test("a marker deleted while bb runs is put back by status, which wakes the idle service", { timeout: 15000 }, async () => {
-  const f = fixture();
+test("a marker deleted while bb runs is restored by the idle service without a CLI kick", { timeout: 15000 }, async () => {
+  const f = fixture(500);
   const stop = new AbortController();
   const service = f.start(stop.signal);
   const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
   try {
     assert.equal((await f.setup()).exitCode, 0);
     assert.equal((await f.cli(["resume", "alice"])).exitCode, 0);
-    rmSync(join(f.dir, "enabled"));
-    await wait(1500); // the loop finds no marker and idles
-    // Slack is next due in pollSeconds (30 s), so the loop's own SQLite reads, one pass a second, show it running
-    const counter = countReads(f.db as DatabaseSync);
-    await wait(1200);
-    assert.equal(counter.reads, 0, "without its marker the enabled profile is not stepped at all");
-    assert.equal((await f.cli(["status", "alice"])).exitCode, 0);
-    assert.equal(existsSync(join(f.dir, "enabled")), true, "status put the marker back");
-    const afterStatus = counter.reads;
-    await wait(1500);
-    assert.ok(counter.reads > afterStatus, "status woke the service, which steps the profile again");
+    const marker = join(f.dir, "enabled");
+    rmSync(marker);
+    for (let i = 0; i < 60 && !existsSync(marker); i++) await wait(50);
+    assert.equal(existsSync(marker), true, "the idle watcher restored the marker without a CLI kick");
+    const calls = f.calls.length;
+    f.advance(30_000);
+    for (let i = 0; i < 60 && f.calls.length === calls; i++) await wait(50);
+    assert.ok(f.calls.length > calls, "the enabled profile resumed Slack reads without a CLI kick");
   } finally {
     stop.abort();
     await service;
