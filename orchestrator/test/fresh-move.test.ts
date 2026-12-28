@@ -9,6 +9,7 @@ import { Engine, type DeliverResult } from "../core/engine.ts";
 import { WRITES } from "../contract.ts";
 import { moveSelection } from "../core/move.ts";
 import { nudgeText } from "../core/batch-inbox.ts";
+import { statusParams } from "../core/status.ts";
 import { testScratchDir } from "./scratch.ts";
 
 // Scratch space inside the worktree (git-ignored): never the system temp folder, never a real projects folder.
@@ -20,6 +21,7 @@ after(() => {
 });
 
 type Tool = { name: string; parameters: { parse(v: unknown): unknown }; execute(p: unknown, ctx: { threadId: string }): Promise<{ content: { text: string }[]; isError?: boolean }> };
+type Cli = (argv: string[], ctx: { threadId: string | null; cwd: string | null }) => Promise<{ exitCode: number; stdout?: string; stderr?: string }>;
 type Route = (c: unknown) => Promise<Response>;
 type BbThread = { id: string; projectId: string; environmentId: string | null; status: string; archivedAt: number | null; parentThreadId: string | null; parentNotifications: string; visibility: string; title: string; providerId: string; metadata: Record<string, unknown>; pinnedAt?: number | null };
 
@@ -90,6 +92,7 @@ async function server({ batchInbox = true, pluginHooks = true, keyed = false, se
   const handlers = new Map<string, (ev: any) => unknown>();
   const tools = new Map<string, Tool>();
   const routes = new Map<string, Route>();
+  let cliRun: Cli;
   const noop: any = new Proxy(function () {}, { get: (_t, k) => (k === "then" ? undefined : noop), apply: () => noop });
   const rpc: Record<string, () => Promise<any>> = {};
   const warns: string[] = [];
@@ -138,7 +141,7 @@ async function server({ batchInbox = true, pluginHooks = true, keyed = false, se
             ? [{ id: "baseten/zai-org/GLM-5.4", model: "baseten/zai-org/GLM-5.4", routeProviderId: "baseten", isDefault: true, reasoningDiscovery: "known", defaultReasoningEffort: "medium", supportedReasoningEfforts: ["low", "medium", "high"].map((reasoningEffort) => ({ reasoningEffort })) }]
             : providerId === "acp-agy"
               ? [{ id: "gemini-4-neon", model: "gemini-4-neon", isDefault: true, reasoningDiscovery: "known", defaultReasoningEffort: "high", supportedReasoningEfforts: ["low", "medium", "high"].map((reasoningEffort) => ({ reasoningEffort })) }]
-              : ["claude-opus-5-5", "claude-sonnet-5-5", "gpt-6-astra"].map((model) => ({ id: model, model, reasoningDiscovery: "known", supportedReasoningEfforts: [{ reasoningEffort: "high" }, { reasoningEffort: "xhigh" }, { reasoningEffort: "medium" }] })),
+              : ["claude-opus-5-5", "claude-sonnet-5-5", "gpt-6-astra", ...(providerId === "codex" ? ["gpt-6.3-astra"] : [])].map((model) => ({ id: model, model, reasoningDiscovery: "known", supportedReasoningEfforts: [{ reasoningEffort: "high" }, { reasoningEffort: "xhigh" }, { reasoningEffort: "medium" }] })),
       }),
     },
     hosts: { list: async () => [{ id: "host-1", status: "connected", lifecycle: { phase: "active" } }] },
@@ -262,6 +265,7 @@ async function server({ batchInbox = true, pluginHooks = true, keyed = false, se
             },
           };
         if (k === "storage") return { database: () => db, kv: noop };
+        if (k === "cli") return { register: (c: { run: Cli }) => { cliRun = c.run; } };
         if (k === "agents") return new Proxy({ registerTool: (t: Tool) => tools.set(t.name, t) }, { get: (a: any, n) => a[n] ?? noop });
         if (k === "http") return { route: (_m: string, path: string, h: Route) => routes.set(path, h) };
         if (k === "rpc") return new Proxy({ register: (_c: unknown, h: Record<string, () => Promise<any>>) => void Object.assign(rpc, h) }, { get: (r: any, n) => r[n] ?? noop });
@@ -297,6 +301,7 @@ async function server({ batchInbox = true, pluginHooks = true, keyed = false, se
     return (await (await routes.get(path)!(c)).json()) as { ok: boolean; result?: any; error?: { kind: string; message: string } };
   };
   const move = (threadId: string) => post(WRITES.moveFresh, { threadId });
+  const cli = (argv: string[], threadId: string | null = null) => cliRun(argv, { threadId, cwd: null });
   const call = async (name: string, raw: unknown, threadId: string) => {
     const t = tools.get(name)!;
     const r = await t.execute(t.parameters.parse(raw), { threadId });
@@ -311,7 +316,7 @@ async function server({ batchInbox = true, pluginHooks = true, keyed = false, se
   };
   /** bb asks the plugin before it starts a turn on `threadId`. */
   const dispatches = (threadId: string) => dispatch.handler!({ thread: { id: threadId } }).action;
-  return { available, usage, modelErrors, pool, logs, root, lead, cosFolder, repo, db, engine, threads, envs, calls, add, pinned, pinOrder, pinAs, failPin, spawns, sends, failUpdate, failStop, failDelete, queued, dispatch, dispatches, warns, ran, hooks, unqueued, services, handlers, rpc, post, move, call, handoff, event, events, turnRequested, running };
+  return { available, usage, modelErrors, pool, logs, root, lead, cosFolder, repo, db, engine, threads, envs, calls, add, pinned, pinOrder, pinAs, failPin, spawns, sends, failUpdate, failStop, failDelete, queued, dispatch, dispatches, warns, ran, hooks, unqueued, services, handlers, rpc, post, move, cli, call, handoff, event, events, turnRequested, running };
 }
 
 const touched = (calls: { op: string; threadId: string }[], op: string) => calls.filter((c) => c.op === op).map((c) => c.threadId);
@@ -812,6 +817,175 @@ test("the CoS moves a lead with orch_move_fresh; nobody else can", async () => {
   const r = await s.call("orch_move_fresh", { who: "lead:demo" }, "T-cos");
   assert.ok(r.ok, r.text);
   assert.match(r.text, /^lead:demo is now T-new1, told to read .*handoff-2026-12-01\.md first\. 2 of 2 thread\(s\) now report under it in bb\. T-lead is stopped and hidden, never archived\.$/);
+});
+
+const cliMove = ["move-fresh", "lead:demo"];
+const codexSuccessor = ["--provider", "codex", "--model", "gpt-6.3-astra", "--reasoning", "high"];
+
+test("CLI move-fresh from a terminal uses the existing successor selection", async () => {
+  const s = await server();
+  s.ran.set("T-lead", { model: "claude-sonnet-5-5", reasoningLevel: "medium" });
+  s.handoff(s.lead);
+  const r = await s.cli(cliMove);
+  assert.equal(r.exitCode, 0, r.stderr);
+  assert.match(r.stdout!, /^lead:demo is now T-new1, told to read .*handoff-2026-12-01\.md first\. 2 of 2 thread\(s\) now report under it in bb\. T-lead is stopped and hidden, never archived\.\n$/);
+  assert.equal(s.engine.liveAt("lead:demo")!.threadId, "T-new1");
+  assert.equal(s.spawns.length, 1);
+  const { providerId, model, reasoningLevel } = s.spawns[0]!;
+  assert.deepEqual([providerId, model, reasoningLevel], ["claude-code", "claude-sonnet-5-5", "medium"]);
+});
+
+test("CLI move-fresh starts on the explicit provider, model and reasoning even when the provider is capped", async () => {
+  const s = await server();
+  s.usage.set("codex", 100);
+  s.handoff(s.lead);
+  const r = await s.cli([...cliMove, ...codexSuccessor]);
+  assert.equal(r.exitCode, 0, r.stderr);
+  assert.equal(s.spawns.length, 1);
+  const { providerId, model, reasoningLevel } = s.spawns[0]!;
+  assert.deepEqual([providerId, model, reasoningLevel], ["codex", "gpt-6.3-astra", "high"]);
+});
+
+test("CLI move-fresh validates explicit selections and flag pairs before creating threads", async () => {
+  const s = await server();
+  s.handoff(s.lead);
+  for (const [flags, message] of [
+    [["--provider", "codex", "--model", "unknown-model"], /model unknown-model is unavailable for codex/],
+    [["--provider", "unknown-provider", "--model", "gpt-6.3-astra"], /provider unknown-provider is unavailable/],
+    [["--provider", "codex", "--model", "gpt-6.3-astra", "--reasoning", "unknown-level"], /reasoning unknown-level is unsupported/],
+    [["--provider", "codex"], /--provider.*--model/],
+    [["--model", "gpt-6.3-astra"], /--provider.*--model/],
+    [["--reasoning", "high"], /--provider.*--model/],
+    [[...codexSuccessor.slice(0, 4), "--reasoning"], /--reasoning/],
+  ] as const) {
+    const r = await s.cli([...cliMove, ...flags]);
+    assert.equal(r.exitCode, 1, flags.join(" "));
+    assert.match(r.stderr!, message);
+  }
+  assert.equal(s.spawns.length, 0);
+  assert.equal(s.engine.moveOf("T-lead"), null);
+  const r = await s.cli([...cliMove, ...codexSuccessor.slice(0, 4)]);
+  assert.equal(r.exitCode, 0, r.stderr);
+  assert.deepEqual([s.spawns[0]!.providerId, s.spawns[0]!.model, s.spawns[0]!.reasoningLevel], ["codex", "gpt-6.3-astra", undefined]);
+});
+
+test("CLI move-fresh refuses lead and unregistered callers and allows the live CoS", async () => {
+  const s = await server();
+  s.handoff(s.lead);
+  for (const from of ["T-lead", "T-kid1", "T-unregistered"]) {
+    const r = await s.cli(cliMove, from);
+    assert.equal(r.exitCode, 1, from);
+    assert.match(r.stderr!, /forbidden/);
+  }
+  assert.equal(s.spawns.length, 0);
+  const r = await s.cli(cliMove, "T-cos");
+  assert.equal(r.exitCode, 0, r.stderr);
+  assert.equal(s.engine.liveAt("lead:demo")!.threadId, "T-new1");
+});
+
+test("CLI move-fresh accepts only a live lead address", async () => {
+  const s = await server();
+  s.handoff(s.lead);
+  s.handoff(s.cosFolder);
+  s.engine.register("T-archived", "lead", "archived");
+  s.engine.setStatus("T-archived", "archived");
+  for (const args of [[], ["cos"], ["T-lead"], ["thread:demo:1"], ["steward"], ["lead:missing"], ["lead:archived"]]) {
+    const r = await s.cli(["move-fresh", ...args]);
+    assert.equal(r.exitCode, 1, args.join(" "));
+    assert.equal(r.stdout, "");
+  }
+  assert.equal(s.spawns.length, 0);
+  assert.deepEqual(s.calls, []);
+});
+
+test("CLI move-fresh reports the existing handoff, mid-turn, hold and batchInbox refusals on stderr", async () => {
+  const s = await server();
+  const withoutBatch = await server({ batchInbox: false });
+  const refused = async (host: typeof s, message: RegExp) => {
+    const r = await host.cli(cliMove);
+    assert.equal(r.exitCode, 1);
+    assert.equal(r.stdout, "");
+    assert.match(r.stderr!, message);
+  };
+  await refused(s, /no handoff-<UTC date>\.md from the last 24 h/);
+  s.handoff(s.lead);
+  s.threads.get("T-lead")!.status = "active";
+  await refused(s, /lead:demo is mid-turn \(active\): wait for idle, then move it/);
+  s.threads.get("T-lead")!.status = "idle";
+  s.engine.setHold("demo", true);
+  await refused(s, /demo is on hold: resume it first/);
+  await refused(withoutBatch, /turn on batchInbox to move/);
+  assert.equal(s.spawns.length + withoutBatch.spawns.length, 0);
+  assert.deepEqual(s.calls, []);
+});
+
+test("CLI move-fresh audits successful and refused calls on the Board", async () => {
+  const s = await server();
+  await s.cli(cliMove, "T-lead");
+  s.handoff(s.lead);
+  await s.cli(cliMove);
+  const notices = s.engine.board().filter((row) => row.kind === "notice" && row.title.startsWith("CLI: bb orchestrator move-fresh"));
+  assert.equal(notices.length, 2);
+  assert.ok(notices.some((row) => row.body.includes("lead:demo")));
+  assert.ok(notices.some((row) => row.body.includes("terminal")));
+});
+
+test("CLI move-fresh retries the same successor when the move is interrupted before or after takeover", async () => {
+  for (const afterTakeover of [false, true]) {
+    const s = await server();
+    s.handoff(s.lead);
+    if (afterTakeover) s.failUpdate.add("T-kid2");
+    else s.hooks.spawn = () => void s.running.add("T-lead");
+    const first = await s.cli([...cliMove, ...codexSuccessor]);
+    assert.equal(first.exitCode, afterTakeover ? 0 : 1, first.stderr);
+    if (afterTakeover) assert.match(first.stdout!, /Not finished/);
+    else assert.match(first.stderr!, /went mid-turn/);
+    s.failUpdate.clear();
+    s.running.clear();
+    const retry = await s.cli([...cliMove, "--provider", "claude-code", "--model", "claude-opus-5-5"]);
+    assert.equal(retry.exitCode, 0, retry.stderr);
+    assert.equal(s.spawns.length, 1);
+    assert.equal(s.engine.liveAt("lead:demo")!.threadId, "T-new1");
+    assert.equal(s.engine.successorOf("T-lead")!.threadId, "T-new1");
+    assert.deepEqual(s.engine.unfinishedMoves(), []);
+  }
+});
+
+test("CLI status --json reports live lead fields and each source of open work", async () => {
+  const s = await server();
+  s.handoff(s.lead);
+  s.ran.set("T-lead", { model: "claude-sonnet-5-5", reasoningLevel: "medium" });
+  s.add({ id: "T-busy", environmentId: "env-wt1", providerId: "codex", status: "starting" });
+  const busy = s.engine.register("T-busy", "lead", "busy");
+  s.engine.setStatus("T-busy", "idle");
+  s.engine.setHold("busy", true);
+  s.ran.set("T-busy", { model: "gpt-6.3-astra", reasoningLevel: "high" });
+  s.add({ id: "T-archived", archivedAt: 1 });
+  s.engine.register("T-archived", "lead", "archived");
+  s.engine.setStatus("T-archived", "archived");
+  const status = async () => {
+    const r = await s.cli(["status", "--json"]);
+    assert.equal(r.exitCode, 0, r.stderr);
+    const result = JSON.parse(r.stdout!);
+    result.leads.sort((a: { address: string }, b: { address: string }) => a.address.localeCompare(b.address));
+    return result;
+  };
+  const leads = [
+    { address: "lead:busy", threadId: "T-busy", threadStatus: "starting", midTurn: true, held: true, openWork: false, handoffFresh: false, provider: "codex", model: "gpt-6.3-astra" },
+    { address: "lead:demo", threadId: "T-lead", threadStatus: "idle", midTurn: false, held: false, openWork: true, handoffFresh: true, provider: "claude-code", model: "claude-sonnet-5-5" },
+  ];
+  assert.deepEqual(await status(), { leads });
+  s.engine.publishStatus(busy, statusParams.parse({ goal: "Ship it", steps: [{ title: "Build", state: "current" }] }));
+  s.engine.setStatus("T-kid1", "archived");
+  s.engine.setStatus("T-kid2", "archived");
+  s.handoff(s.lead, HOUR);
+  leads[0]!.openWork = true;
+  leads[1]!.openWork = false;
+  leads[1]!.handoffFresh = false;
+  assert.deepEqual(await status(), { leads });
+  s.engine.send(s.engine.liveAt("cos")!, "lead:demo", "Follow up", null, null, { severity: "INFO" });
+  leads[1]!.openWork = true;
+  assert.deepEqual(await status(), { leads });
 });
 
 test("a pinned lead's successor takes its place in Pinned, wherever it sat, and the old thread is unpinned", async () => {

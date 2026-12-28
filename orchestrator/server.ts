@@ -113,9 +113,10 @@ import {
 } from "./core/memory.ts";
 import { tokensForLevel } from "./mons.ts";
 import { placeable, pruneSections } from "./core/sections.ts";
-import { type Agent, addressFor, type Decision, EngineError, OUTCOMES, replacementFields, projectTitle, type Role, ROLES, sectionTitle } from "./core/model.ts";
+import { type Agent, addressFor, type Decision, EngineError, OUTCOMES, PROJECT_RE, replacementFields, projectTitle, type Role, ROLES, sectionTitle } from "./core/model.ts";
 import { introSentence, type LeadStartPorts, leadBrief, loadBrief, parseRepos, projectFolder, samePath, scopingThreadStart, startLead, type StartedBy } from "./core/start.ts";
 import { freshHandoff, HANDOFF_FRESH_MS, MID_TURN, movePrompt, moveSelection } from "./core/move.ts";
+import { redactSecrets } from "./core/secret-text.ts";
 import { cascadeFrom, type Facts, inFlightLines, inFlightRefusal, type Kept, keepReason, keptLine, type Link, restoreLead, settleInBb } from "./core/archive-project.ts";
 import { readPersonaPack } from "./personas.ts";
 import { externalMailSchema, integrationRoutes, allowImport } from "./core/integration.ts";
@@ -1198,7 +1199,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
-  type ThreadInfo = { id: string; projectId: string; environmentId: string | null; providerId?: string; title: string | null; lastReadAt: number | null; latestAttentionAt: number | null; status: string; pinnedAt?: number | null };
+  type ThreadInfo = { id: string; projectId: string; environmentId: string | null; providerId?: string; title: string | null; lastReadAt: number | null; latestAttentionAt: number | null; status: string; pinnedAt?: number | null; archivedAt?: number | null };
   const threadInfo = async (threadId: string) => (await bb.sdk.threads.get({ threadId })) as unknown as ThreadInfo;
 
   async function prFetch(envIds: string[]): Promise<Record<string, PrResult>> {
@@ -4958,9 +4959,12 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   type MoveResult = { address: string; threadId: string; from: string; handoff: string | null; already: boolean; children: { threadId: string; ok: boolean; why: string | null }[]; stop: "stopped" | "at turn end" | "failed"; hidden: boolean; failed: string[]; pin?: string };
+  type SuccessorOverride = { provider: string; model: string; reasoning?: string };
+  const moveHandoff = (folder: string, threadId: string) =>
+    freshHandoff(folder, Math.max(Date.now() - HANDOFF_FRESH_MS, engine.roleSince(threadId) ?? 0));
 
   /** A retry finishes what a failed run left undone and never starts a second successor. */
-  async function moveFresh(fromThreadId: string, caller: string | null): Promise<MoveResult> {
+  async function moveFresh(fromThreadId: string, caller: string | null, override?: SuccessorOverride): Promise<MoveResult> {
     const was = engine.agentByThreadEver(fromThreadId);
     if (!was) throw new EngineError("not_found", `${fromThreadId} is not the thread of a live CoS or lead`);
     if (was.role !== "cos" && was.role !== "lead") throw new EngineError("forbidden", `only the CoS or a lead moves to a fresh thread, not ${was.address}`);
@@ -4982,7 +4986,7 @@ export default async function plugin(bb: BbPluginApi) {
     engine.fence(old.threadId);
     let committed = false;
     try {
-      const succ = await takeOver(old, th, self);
+      const succ = await takeOver(old, th, self, override);
       committed = true;
       return succ;
     } finally {
@@ -4994,12 +4998,12 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
-  async function takeOver(old: Agent, th: ThreadInfo & { providerId?: string; parentThreadId?: string | null; parentNotifications?: "auto" | "off" | "stuck" }, self: boolean): Promise<MoveResult> {
+  async function takeOver(old: Agent, th: ThreadInfo & { providerId?: string; parentThreadId?: string | null; parentNotifications?: "auto" | "off" | "stuck" }, self: boolean, override?: SuccessorOverride): Promise<MoveResult> {
     if (!th.environmentId) throw new EngineError("bad_state", `${old.address} has no environment`);
     const env = (await bb.sdk.environments.get({ environmentId: th.environmentId })) as unknown as { path?: string | null; hostId?: string | null };
     if (!env.path || !env.hostId) throw new EngineError("bad_state", `${old.address}'s environment has no folder on a machine`);
     const folder = realpathSync(env.path);
-    const handoff = freshHandoff(folder, Math.max(Date.now() - HANDOFF_FRESH_MS, engine.roleSince(old.threadId) ?? 0));
+    const handoff = moveHandoff(folder, old.threadId);
     if (!handoff)
       throw new EngineError(
         "bad_state",
@@ -5017,18 +5021,23 @@ export default async function plugin(bb: BbPluginApi) {
       ? { provider: roleProfile.provider, model: roleProfile.model, reasoning: roleProfile.reasoning ?? "", carried: false }
       : moveSelection(th.providerId, ran, configured);
     const first = movePrompt(brief, handoff);
-    const rec = engine.moveBegin(old.threadId, first);
+    const rec = override ? engine.moveOf(old.threadId) : engine.moveBegin(old.threadId, first);
     let spawned: { id: string; environmentId?: string | null } | null = null;
     const keyed = await keyedCore;
-    let newId = rec.to ?? (keyed ? null : await orphanSuccessor(old.threadId, th.projectId));
+    let newId = rec?.to ?? (keyed ? null : await orphanSuccessor(old.threadId, th.projectId));
     if (newId) {
+      if (override) engine.moveBegin(old.threadId, first);
       const successor = (await threadInfo(newId)) as ThreadInfo & { providerId?: string };
       const options = await bb.sdk.threads.defaultExecutionOptions({ threadId: newId }).catch(() => null);
       conf = moveSelection(successor.providerId, options, roleProfile ? conf : (successor.providerId === configured.provider ? configured : conf));
     } else {
-      const selection = roleProfile
-        ? await profileSelection(bb.sdk.providers, { hostId: env.hostId, projectId: th.projectId }, roleProfile, {}, { warn: (m) => bb.log.warn(m) })
-        : await successorSelection(bb.sdk, { hostId: env.hostId, projectId: th.projectId }, conf, configured, { defaults: START_DEFAULTS[old.role as "lead" | "cos"], warn: (m) => bb.log.warn(m), dropUnlistedReasoning: conf.carried });
+      const target = { hostId: env.hostId, projectId: th.projectId };
+      const selection = override
+        ? await spawnSelection(bb.sdk.providers, target, override)
+        : roleProfile
+          ? await profileSelection(bb.sdk.providers, target, roleProfile, {}, { warn: (m) => bb.log.warn(m) })
+          : await successorSelection(bb.sdk, target, conf, configured, { defaults: START_DEFAULTS[old.role as "lead" | "cos"], warn: (m) => bb.log.warn(m), dropUnlistedReasoning: conf.carried });
+      if (override) engine.moveBegin(old.threadId, first);
       conf = { provider: selection.providerId, model: selection.model ?? "", reasoning: selection.reasoningLevel ?? "" };
       const body = {
         projectId: th.projectId,
@@ -5049,7 +5058,7 @@ export default async function plugin(bb: BbPluginApi) {
         newId = spawned.id;
       }
     }
-    if (!rec.to) engine.moveSpawned(old.threadId, newId, "sent");
+    if (!rec?.to) engine.moveSpawned(old.threadId, newId, "sent");
     const discard = async (why: string): Promise<never> => {
       engine.moveSpawned(old.threadId, newId!, "interrupted");
       await bb.sdk.threads.stop({ threadId: newId! }).catch((x: unknown) => bb.log.warn(`move: stop ${newId}: ${errText(x)}`));
@@ -5380,8 +5389,61 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
+  const moveFreshUsage = "bb orchestrator move-fresh <lead:slug> [--provider P --model M [--reasoning L]]";
+  const moveLeadAddress = (address: string | undefined): address is string =>
+    !!address?.startsWith("lead:") && PROJECT_RE.test(address.slice("lead:".length));
+  const privateCliText = (value: string) => redactSecrets(value).replace(/[\w.!#$%&'*+\/=?^`{|}~-]+@[\w.-]+\.[a-z]{2,}/gi, "[redacted]");
+
+  function successorOverride(args: string[]): SuccessorOverride | undefined {
+    if (!args.length) return;
+    const flags = new Map<string, string>();
+    for (let i = 0; i < args.length; i += 2) {
+      const flag = args[i]!;
+      const value = args[i + 1]?.trim();
+      if (!["--provider", "--model", "--reasoning"].includes(flag) || !value || value.startsWith("--") || flags.has(flag))
+        throw new EngineError("invalid", moveFreshUsage);
+      flags.set(flag, value);
+    }
+    const provider = flags.get("--provider");
+    const model = flags.get("--model");
+    if (!provider || !model) throw new EngineError("invalid", moveFreshUsage);
+    return { provider, model, reasoning: flags.get("--reasoning") };
+  }
+
+  async function leadStatusJson() {
+    const agents = engine.agents().filter((a) => a.status !== "archived");
+    const leads = agents.filter((a) => a.role === "lead");
+    const parents = new Set(agents.filter((a) => a.role === "thread").map((a) => a.parentThreadId));
+    const inboxes = new Set(leads.length ? engine.items(-1)
+      .filter((item) => item.state === "pending" || item.state === "queued" || item.state === "delivered")
+      .map((item) => item.recipient) : []);
+    const rows = await Promise.all(leads.map(async (lead) => {
+      const thread = await threadInfo(lead.threadId);
+      if (thread.archivedAt != null) return null;
+      const [options, handoffFresh] = await Promise.all([
+        bb.sdk.threads.defaultExecutionOptions({ threadId: lead.threadId }).catch(() => null),
+        thread.environmentId ? bb.sdk.environments.get({ environmentId: thread.environmentId })
+          .then((env) => Boolean(env.path && moveHandoff(env.path, lead.threadId))).catch(() => false) : false,
+      ]);
+      return {
+        address: lead.address,
+        threadId: lead.threadId,
+        threadStatus: thread.status,
+        midTurn: MID_TURN.includes(thread.status),
+        held: Boolean(engine.project(lead.project!)?.heldAt),
+        openWork: inboxes.has(lead.address) || parents.has(lead.threadId) ||
+          Boolean(engine.leadStatus(lead.project!)?.steps.some((step) => step.state === "current")),
+        handoffFresh,
+        provider: thread.providerId ? privateCliText(thread.providerId) : null,
+        model: options?.model ? privateCliText(options.model) : null,
+      };
+    }));
+    return { leads: rows.filter((row) => row !== null) };
+  }
+
   const usage = [
-    "bb orchestrator status",
+    "bb orchestrator status [--json]",
+    moveFreshUsage,
     "bb orchestrator integration import <json-file> | integration receipts <source> [after-sequence] [limit] | integration heartbeat <source> [--every <minutes>]",
     "bb orchestrator adopt <threadId> <role> --approval <reference> [--project <slug>] [--parent <threadId>]",
     "bb orchestrator role set <threadId> <cos|steward|lead|thread> [<project>]",
@@ -5410,13 +5472,34 @@ export default async function plugin(bb: BbPluginApi) {
     async run(argv, ctx) {
       if (argv[0] === "slack-watch") return slackWatch!.cli.run(argv, ctx);
       const out = (s: string, code = 0) => ({ exitCode: code, stdout: s.endsWith("\n") ? s : `${s}\n` });
+      const [cmd, ...rest] = argv;
       try {
-        const [cmd, ...rest] = argv;
         // ctx.threadId is the caller's BB_THREAD_ID, unverified: the `self` checks stop honest mistakes, and privileged commands leave a Board line.
         const self = ctx.threadId ? engine.agentByThread(ctx.threadId) : null;
-        if (privileged(cmd, rest))
-          engine.boardAdd("notice", "orchestrator", null, `CLI: bb orchestrator ${argv.join(" ")}`.slice(0, 200), `Run from ${self ? self.address : ctx.threadId ? `thread ${ctx.threadId}` : "no bb thread (a terminal, or a caller that dropped BB_THREAD_ID)"}${ctx.cwd ? ` in ${ctx.cwd}` : ""}.`, null);
+        if (privileged(cmd, rest)) {
+          if (cmd === "move-fresh") {
+            const title = `CLI: bb orchestrator move-fresh${moveLeadAddress(rest[0]) ? ` ${rest[0]}` : ""}`;
+            const source = self?.address ?? (ctx.threadId ? "an unregistered bb thread" : "a terminal");
+            engine.boardAdd("notice", "orchestrator", null, privateCliText(title), `Run from ${source}.`, null);
+          } else {
+            engine.boardAdd("notice", "orchestrator", null, `CLI: bb orchestrator ${argv.join(" ")}`.slice(0, 200), `Run from ${self ? self.address : ctx.threadId ? `thread ${ctx.threadId}` : "no bb thread (a terminal, or a caller that dropped BB_THREAD_ID)"}${ctx.cwd ? ` in ${ctx.cwd}` : ""}.`, null);
+          }
+        }
         switch (cmd) {
+          case "move-fresh": {
+            const r = await oneAtATime(() => {
+              const callerId = ctx.threadId ?? null;
+              if (callerId !== null && engine.liveAt("cos")?.threadId !== callerId) throw new EngineError("forbidden", "CoS only");
+              const [address, ...flags] = rest;
+              if (!moveLeadAddress(address)) throw new EngineError("invalid", moveFreshUsage);
+              const lead = engine.liveAt(address);
+              if (lead?.role !== "lead") throw new EngineError("not_found", `no live ${address}`);
+              const unfinished = engine.unfinishedMoves().find((m) => m.address === address && m.to === lead.threadId);
+              return moveFresh(unfinished?.from ?? lead.threadId, callerId, successorOverride(flags));
+            });
+            void flush();
+            return out(privateCliText(moveText(r)));
+          }
           case "pin":
           case "unpin": {
             const [slug, target] = rest;
@@ -5428,6 +5511,7 @@ export default async function plugin(bb: BbPluginApi) {
             return out(`${r.created ? "pinned" : "already pinned"} ${r.pin.id}: ${r.pin.title}`);
           }
           case "status": {
+            if (rest.includes("--json")) return out(JSON.stringify(await leadStatusJson()));
             const lines = engine.agents().map((a) => `${a.address.padEnd(24)} ${a.role.padEnd(8)} ${a.status.padEnd(8)} ${a.threadId} parent=${a.parentThreadId ?? "none"}`);
             const ny = engine.needsYou();
             return out(`${lines.join("\n") || "no agents"}\nNeeds you: ${ny.cards.length} card(s), ${ny.triaging.length} being triaged, ${ny.deferred.length} deferred; dead letters: ${engine.deadLetters().length}`);
@@ -5675,7 +5759,8 @@ export default async function plugin(bb: BbPluginApi) {
             return out(usage.join("\n"), cmd ? 2 : 0);
         }
       } catch (e) {
-        return { exitCode: 1, stdout: "", stderr: `${errText(e)}\n` };
+        const message = errText(e);
+        return { exitCode: 1, stdout: "", stderr: `${cmd === "move-fresh" || (cmd === "status" && rest.includes("--json")) ? privateCliText(message) : message}\n` };
       }
     },
   });
@@ -5716,6 +5801,7 @@ export function privileged(cmd: string | undefined, rest: string[]): boolean {
     case "adopt":
     case "role":
     case "spawn":
+    case "move-fresh":
     case "intent":
     case "stop":
     case "start":
