@@ -7,6 +7,7 @@ import { gh, prHandlers } from "./open-prs/host.ts";
 import { parseLogin, parseMerged, parseReleases, sinceGhArgs } from "./core/since.ts";
 import { queueHandlers } from "./review-queue/host.ts";
 import { mpHandlers } from "./multiplayer/host.ts";
+import factory from "./factory/host.ts";
 
 const sinceHandlers = {
   "board.repoActivity": async ({ repo, day }: { repo: string; day: string }) => ({
@@ -36,5 +37,5 @@ export async function checkBaseBranch({ path, branch }: { path: string; branch: 
 
 export default experimental_defineHostEntry({
   contract: orchHostContract,
-  handlers: { ...cloud.handlers, ...prHandlers, ...queueHandlers, ...mpHandlers, ...sinceHandlers, "repo.checkBaseBranch": checkBaseBranch },
+  handlers: { ...cloud.handlers, ...prHandlers, ...queueHandlers, ...mpHandlers, ...factory.handlers, ...sinceHandlers, "repo.checkBaseBranch": checkBaseBranch },
 });

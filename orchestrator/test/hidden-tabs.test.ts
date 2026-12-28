@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { shownTabs } from "../app/hidden-tabs.ts";
+import { shownTabs, shownUntilUsed } from "../app/hidden-tabs.ts";
 
 const app = readFileSync(new URL("../app.tsx", import.meta.url), "utf8");
 const server = readFileSync(new URL("../server.ts", import.meta.url), "utf8");
@@ -50,4 +50,14 @@ test("hiddenTabs never hides the four places (Home first, step 2): it applies to
   const keep = new Set(["home", "chat"]);
   assert.deepEqual(shownTabs(views, new Set(["home", "chat", "rules"]), new Set(["home"]), new Set(), keep).map((v) => v.id), ["home", "chat"]);
   assert.match(app, /const PLACES = new Set\(\[\.\.\.MAIN\.map\(\(m\) => m\.id\), "alerts", "open-prs"\]\);/);
+});
+
+test("the Factory tab shows by default and hides when showFactory is off", () => {
+  const views = [...VIEWS, { id: "factory", label: "Factory" }];
+  const on = new Set(shownUntilUsed({ boards: 0, queueSetUp: false, gameboy: false, cloud: false, factory: true }));
+  assert.ok(shownTabs(views, new Set(), new Set(["deliverables"]), on).some((v) => v.id === "factory"));
+  const off = new Set(shownUntilUsed({ boards: 0, queueSetUp: false, gameboy: false, cloud: false, factory: false }));
+  assert.ok(!shownTabs(views, new Set(), new Set(["deliverables"]), off).some((v) => v.id === "factory"));
+  assert.match(server, /showFactory: \{ type: "boolean", label: "Tools: Factory", default: true \}/);
+  assert.match(app, /\{ id: "factory", subPath: "factory", label: "Factory" \}/);
 });

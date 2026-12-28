@@ -1,6 +1,6 @@
 import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FocusEvent as ReactFocusEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import type { z } from "zod";
-import { useBbNavigate } from "@get-bb/plugin-sdk/app";
+import { useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
 import {
   WRITES,
   type Agents,
@@ -83,6 +83,8 @@ import { buildProjectNameMap, projectDisplayName, useIdentity } from "./identity
 import { ProjectPins, pinsCss } from "./pins.tsx";
 import { PathwaysPart } from "./pathways.tsx";
 import { ProjectExpandBody } from "./project-expand.tsx";
+import { PoolGrid, type PoolSlots } from "../factory/app.tsx";
+import { factoryPageContract } from "../factory/contract.ts";
 import { ProjectMoreMenu } from "./project-menu.tsx";
 import { WorkstreamRowList, workstreamCss } from "./workstream-lines.tsx";
 import {
@@ -141,6 +143,7 @@ export type DesktopProjectsProps = {
   onNeedsProject?: (slug: string | null) => void;
   initialFilter?: NeedsFilter;
   initialOpenGroups?: readonly string[];
+  poolInitial?: { slots: PoolSlots; takenAt: number };
 };
 
 const TONE_VARS = `
@@ -640,6 +643,7 @@ export function ProjectAvatar({
 }
 
 function ProjectCard({
+  poolSlots,
   project,
   items,
   lead,
@@ -679,6 +683,7 @@ function ProjectCard({
   after,
 }: {
   project: Project;
+  poolSlots?: PoolSlots;
   items: OwnerItem[];
   lead: Roster[number] | undefined;
   lanes?: readonly Lane[];
@@ -950,6 +955,7 @@ function ProjectCard({
             <div className="p-expand-stack">
               <ProjectPins slug={project.slug} now={now} busy={busy} pinning={pinning} setPinning={setPinning} />
               <ProjectExpandBody
+                poolSlots={poolSlots}
                 project={project}
                 items={items}
                 lanes={lanes}
@@ -1077,6 +1083,45 @@ function filterVisibleProps(live: DesktopProjectsProps): DesktopProjectsProps {
   return { ...live, queue, reviews, needs, scope, deliverables };
 }
 
+
+function PoolSection({ slots, takenAt, selected, onSelect }: { slots: PoolSlots; takenAt: number; selected: number | null; onSelect: (slot: number | null) => void }) {
+  return (
+    <details open className="mb-3 rounded-lg border border-border px-3 py-2" data-projects-pool>
+      <summary className="cursor-pointer text-sm font-medium">Worktree pool</summary>
+      <div className="pt-2">
+        <PoolGrid slots={slots} takenAt={takenAt} selected={selected} onSelect={onSelect} />
+      </div>
+    </details>
+  );
+}
+
+function usePoolData(initial?: { slots: PoolSlots; takenAt: number }) {
+  const rpc = useRpc<typeof factoryPageContract>();
+  const [slots, setSlots] = useState<PoolSlots | null>(initial?.slots ?? null);
+  const [takenAt, setTakenAt] = useState(initial?.takenAt ?? 0);
+  const [refreshMinutes, setRefreshMinutes] = useState(5);
+  const load = useCallback(() => {
+    if (initial) return;
+    if (typeof rpc.call !== "function") return;
+    rpc.call("fx.snapshot", { hostId: null }).then((snapshot) => {
+      if (snapshot.pool.ok) { setSlots(snapshot.pool.data.slots); setTakenAt(snapshot.takenAt); }
+      setRefreshMinutes(snapshot.refreshMinutes);
+    }, () => {});
+  }, [rpc, initial]);
+  useEffect(() => {
+    load();
+    const tick = () => { if (!document.hidden) load(); };
+    const timer = setInterval(tick, refreshMinutes * 60_000);
+    const onVisible = () => { if (document.visibilityState === "visible") load(); };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [load, refreshMinutes]);
+  return slots ? { slots, takenAt } : null;
+}
+
 export function DesktopProjects(live: DesktopProjectsProps) {
   useGate();
   const root = useRef<HTMLDivElement>(null);
@@ -1098,6 +1143,8 @@ export function DesktopProjects(live: DesktopProjectsProps) {
   });
 
   const nav = useBbNavigate();
+  const poolData = usePoolData(live.poolInitial);
+  const [poolSelected, setPoolSelected] = useState<number | null>(null);
   const touch = useCoarsePhone();
   const phone = live.phone ?? touch;
   const inTwoPane = !!live.twoPane;
@@ -1720,6 +1767,7 @@ export function DesktopProjects(live: DesktopProjectsProps) {
   const cards = useMemo(
     () => (
       <>
+        {poolData ? <PoolSection slots={poolData.slots} takenAt={poolData.takenAt} selected={poolSelected} onSelect={setPoolSelected} /> : null}
         <div ref={cardsListRef} className="p-cards-list">
         {active.map((p) => {
           const lead = p.lead ? props.roster?.find((a) => a.threadId === p.lead!.threadId) : undefined;
@@ -1731,6 +1779,7 @@ export function DesktopProjects(live: DesktopProjectsProps) {
           return (
             <ProjectCard
               key={p.slug}
+              poolSlots={poolData?.slots}
               project={p}
               items={pItems}
               lead={lead}
@@ -1786,6 +1835,7 @@ export function DesktopProjects(live: DesktopProjectsProps) {
               return (
                 <ProjectCard
                   key={extra.slug}
+                  poolSlots={poolData?.slots}
                   project={extra}
                   items={projectItemsByProject.get(extra.slug) ?? []}
                   lead={lead}

@@ -5,6 +5,7 @@ import { ownerQueue, projectReviews, tabBadges } from "./app/owner-queue.ts";
 import { styleHref } from "./app/style-href.ts";
 import { VisualBlocksStyle } from "./app/visual-blocks.tsx";
 import { CloudView } from "./cloud/app.tsx";
+import { FactoryView } from "./factory/app.tsx";
 import { GameView } from "./gameboy/app.tsx";
 import { MultiplayerTab, TeamBoards } from "./multiplayer/app.tsx";
 import { MULTIPLAYER_CHANNEL } from "./multiplayer/contract.ts";
@@ -85,6 +86,7 @@ const VIEWS = [
   // without a cloud config it says what to set up
   { id: "cloud", subPath: "cloud", label: "Cloud" },
   { id: "gameboy", subPath: "gameboy", label: "Game Boy" },
+  { id: "factory", subPath: "factory", label: "Factory" },
   { id: "settings", subPath: "settings", label: "Settings" },
   { id: "board", subPath: "board", label: "Activity" },
   { id: "more", subPath: "more", label: "More" },
@@ -917,6 +919,8 @@ function OrchestratorPanel({ subPath }: PluginNavPanelProps) {
             )}
           </div>
         );
+      case "factory":
+        return <FactoryView />;
       default:
         return null;
     }
@@ -948,7 +952,7 @@ function OrchestratorPanel({ subPath }: PluginNavPanelProps) {
               solo={solo}
               title={(r) => titleOf(r, config.data?.projectNames)}
               render={render}
-              fill={(v) => v === "alerts" || v === "chat" || v === "cloud" || v === "gameboy"}
+              fill={(v) => v === "alerts" || v === "chat" || v === "cloud" || v === "gameboy" || v === "factory"}
               wide={(v) => v === "projects" || v === "deliverables" || v === "open-prs" || v === "multiplayer" || v === "coderabbit"}
               paneActive={(r) => {
                 if (r.view === "chat") {
